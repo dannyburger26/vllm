@@ -318,10 +318,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
 
-        self.decode_query_len = (
-            self.num_speculative_steps
-            + self.model_state.num_new_sampled_tokens_per_step
-        )
+        self.decode_query_len = self._get_decode_query_len()
 
         # Initialize samplers. Model states may override via custom_sampler().
         if self.is_last_pp_rank and not self.is_pooling_model:
@@ -373,6 +370,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 dtype=self.model_config.dtype,
                 device=self.device,
             )
+
+    def _get_decode_query_len(self) -> int:
+        return (
+            self.num_speculative_steps
+            + self.model_state.num_new_sampled_tokens_per_step
+        )
 
     def get_model(self) -> nn.Module:
         return self.model
@@ -1656,3 +1659,4 @@ def sort_batch_req_ids(
     # relies on uniform decodes (query_len == decode_query_len) leading.
     key = lambda r: ((num := num_tokens_per_req[r]) != decode_query_len, num)
     return sorted(num_tokens_per_req, key=key)
+
