@@ -92,25 +92,31 @@ class Qwen3DSparkModel(DFlashQwen3Model):
         )
         # DepthCal: per-slot log-scale coefficients of the DSpark mixture
         #   logits_i = exp(rho_i) * proposer_logits_i + exp(kappa_i) * markov_bias_i
-        # Zeros keep exp(.) == 1, i.e. the legacy "proposer + bias" behaviour, so
-        # checkpoints without DepthCal are unaffected. ``load_weights`` prefixes
-        # every non-lm_head key with "model.", so a checkpoint ``depth_rho``
-        # lands on ``model.depth_rho``; do NOT add these keys to skip_substrs or
-        # the mixture silently degrades to the unweighted sum.
-        if getattr(config, "enable_depth_calibration", False):
-            block_size = int(
-                getattr(config, "dspark_block_size", None)
-                or getattr(config, "block_size", None)
-                or vllm_config.speculative_config.num_speculative_tokens
-            )
-            self.depth_rho = nn.Parameter(
-                torch.zeros(block_size, dtype=torch.float32),
-                requires_grad=False,
-            )
-            self.depth_kappa = nn.Parameter(
-                torch.zeros(block_size, dtype=torch.float32),
-                requires_grad=False,
-            )
+        #
+        # Registered unconditionally with zeros: exp(0) == 1 reproduces the legacy
+        # "proposer + bias" sum bit-for-bit, so checkpoints without DepthCal are
+        # unaffected, while a checkpoint that ships depth_rho/depth_kappa loads
+        # instead of failing with "no module or parameter named 'depth_kappa'".
+        # The flag cannot gate this: SpeculatorsConfig builds the draft hf_config
+        # from ``transformer_layer_config`` plus a fixed key list in
+        # update_dspark(), which does not copy ``enable_depth_calibration``.
+        #
+        # ``load_weights`` maps these keys onto ``model.depth_*`` (see below); do
+        # NOT add them to skip_substrs or the mixture silently degrades to the
+        # unweighted sum.
+        block_size = int(
+            getattr(config, "dspark_block_size", None)
+            or getattr(config, "block_size", None)
+            or vllm_config.speculative_config.num_speculative_tokens
+        )
+        self.depth_rho = nn.Parameter(
+            torch.zeros(block_size, dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.depth_kappa = nn.Parameter(
+            torch.zeros(block_size, dtype=torch.float32),
+            requires_grad=False,
+        )
 
 
 class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
@@ -175,6 +181,14 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         for name, loaded_weight in weights:
             # t2d is training-only; the draft remaps via d2t at sampling time.
             if "t2d" in name:
+                continue
+            # DepthCal coefficients live on the inner model, so map them directly
+            # instead of letting the generic "model." prefix below mangle keys
+            # that already carry a "model."/"mtp.{i}." prefix. They must not be
+            # dropped either: that would silently keep the unweighted mixture.
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf in ("depth_rho", "depth_kappa"):
+                model_weights[f"model.{leaf}"] = loaded_weight
                 continue
             if "d2t" in name:
                 name = name.replace("d2t", "draft_id_to_target_id")
