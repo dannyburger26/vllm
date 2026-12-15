@@ -90,6 +90,27 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             config.markov_rank,
             prefix=maybe_prefix(prefix, "markov_head"),
         )
+        # DepthCal: per-slot log-scale coefficients of the DSpark mixture
+        #   logits_i = exp(rho_i) * proposer_logits_i + exp(kappa_i) * markov_bias_i
+        # Zeros keep exp(.) == 1, i.e. the legacy "proposer + bias" behaviour, so
+        # checkpoints without DepthCal are unaffected. ``load_weights`` prefixes
+        # every non-lm_head key with "model.", so a checkpoint ``depth_rho``
+        # lands on ``model.depth_rho``; do NOT add these keys to skip_substrs or
+        # the mixture silently degrades to the unweighted sum.
+        if getattr(config, "enable_depth_calibration", False):
+            block_size = int(
+                getattr(config, "dspark_block_size", None)
+                or getattr(config, "block_size", None)
+                or vllm_config.speculative_config.num_speculative_tokens
+            )
+            self.depth_rho = nn.Parameter(
+                torch.zeros(block_size, dtype=torch.float32),
+                requires_grad=False,
+            )
+            self.depth_kappa = nn.Parameter(
+                torch.zeros(block_size, dtype=torch.float32),
+                requires_grad=False,
+            )
 
 
 class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
