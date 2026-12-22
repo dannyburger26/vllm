@@ -866,6 +866,9 @@ class KVCacheGroup:
 
     @property
     def prefix_cacheable(self) -> bool:
+        for spec in self.kv_cache_specs.values():
+            if getattr(spec, "is_draft", False):
+                return False
         return self.manager_cls.prefix_cacheable(self.manager_config)
 
     @property
