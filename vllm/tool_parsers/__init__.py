@@ -22,6 +22,10 @@ Example:
 
 
 _TOOL_PARSERS_TO_REGISTER = {
+    "xing4_0": (
+        "xing4_0_tool_parser",
+        "Xing4_0ToolParser",
+    ),
     "dots": (
         "dots_tool_parser",
         "DotsToolParser",
