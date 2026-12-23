@@ -124,21 +124,39 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
-        self.block_pool = BlockPool(
-            num_gpu_blocks=kv_cache_config.num_blocks,
-            enable_caching=enable_caching,
-            hash_block_size=hash_block_size,
-            enable_kv_cache_events=enable_kv_cache_events,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
+        _pool_ids = kv_cache_config.block_pool_ids
+        if kv_cache_config.pool_num_blocks_list is None:
+            _pool_sizes = {0: kv_cache_config.num_blocks}
+        else:
+            _pool_sizes = {
+                pool_id: kv_cache_config.pool_num_blocks(pool_id)
+                for pool_id in set(_pool_ids)
+            }
+        self.block_pools = {
+            pool_id: BlockPool(
+                num_gpu_blocks=num_blocks,
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=metrics_collector,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            )
+            for pool_id, num_blocks in _pool_sizes.items()
+        }
+        # Legacy alias, kept for the pool-agnostic reads below (the lookahead
+        # token count is identical across pools; the single-group path uses
+        # pool 0).
+        self.block_pool = self.block_pools[0]
 
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                # Groups without a pool of their own (legacy layout, e.g.
+                # host-resident groups) keep the coordinator's pool, as before
+                # per-group pools existed.
+                block_pool=self.block_pools.get(_pool_ids[i], self.block_pool),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -475,7 +493,8 @@ class KVCacheCoordinator(ABC):
 
     def new_step_starts(self) -> None:
         """Notify each pool and manager that a new step is starting."""
-        self.block_pool.new_step_starts()
+        for pool in self.block_pools.values():
+            pool.new_step_starts()
         for manager in self.single_type_managers:
             manager.new_step_starts()
 

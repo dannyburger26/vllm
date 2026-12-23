@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
+    VLLM_PER_GROUP_KV_POOLS: bool = False
+    VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN: int | None = None
+    VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE: float = 1.0
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
@@ -651,6 +654,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Main CUDA version of vLLM. This follows PyTorch but can be overridden.
     "VLLM_MAIN_CUDA_VERSION": lambda: (
         os.getenv("VLLM_MAIN_CUDA_VERSION", "").lower() or "13.2"
+    ),
+    # Opt into per-group private KV cache pools (one pool per device group).
+    "VLLM_PER_GROUP_KV_POOLS": lambda: os.getenv(
+        "VLLM_PER_GROUP_KV_POOLS", "0"
+    )
+    == "1",
+    # Prompt length used to size the per-group pools; 0/unset means max_model_len.
+    "VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN": lambda: (
+        int(os.getenv("VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN", "0")) or None
+    ),
+    # Scale applied to non-main group demand when splitting the per-group pools.
+    "VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE": lambda: float(
+        os.getenv("VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE", "1") or "1"
     ),
     # Controls PyTorch float32 matmul precision mode within vLLM workers.
     # Valid options mirror torch.set_float32_matmul_precision

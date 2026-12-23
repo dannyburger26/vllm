@@ -118,6 +118,7 @@ class KVBlockZeroer:
         static_forward_context: dict[str, Any],
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
+        num_blocks_by_layer: Mapping[str, int] | None = None,
     ) -> None:
         """Precompute the absolute-address table for the Triton zeroing kernel.
 
@@ -166,18 +167,23 @@ class KVBlockZeroer:
                 kv = static_forward_context[layer_name].kv_cache
                 if not isinstance(kv, torch.Tensor):
                     continue
+                layer_num_blocks = (
+                    num_blocks_by_layer.get(layer_name, num_blocks)
+                    if num_blocks_by_layer is not None
+                    else num_blocks
+                )
                 if group.kernel_block_stride:
                     # Bound views address kernel blocks; zero by manager block.
-                    kv = group.map_kv_cache_to_manager_blocks(kv, num_blocks)
+                    kv = group.map_kv_cache_to_manager_blocks(kv, layer_num_blocks)
                 if kv.device.type != self.device.type:
                     continue
                 dp = kv.data_ptr()
 
-                assert kv.shape[0] % num_blocks == 0, (
+                assert kv.shape[0] % layer_num_blocks == 0, (
                     f"{layer_name}: {kv.shape[0]} kernel blocks is not a "
-                    f"multiple of {num_blocks} logical blocks"
+                    f"multiple of {layer_num_blocks} logical blocks"
                 )
-                ratio = kv.shape[0] // num_blocks
+                ratio = kv.shape[0] // layer_num_blocks
 
                 el = kv.element_size()
                 block_stride_bytes = kv.stride(0) * el
@@ -1018,9 +1024,10 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
 
 
 def copy_kv_cache_blocks_inplace(
-    kv_caches: Iterable[torch.Tensor],
+    kv_caches: Iterable[torch.Tensor] | Mapping[str, torch.Tensor],
     num_blocks: int,
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+    num_blocks_by_layer: Mapping[str, int] | None = None,
 ) -> None:
     if not kv_cache_block_copies:
         return
@@ -1029,7 +1036,16 @@ def copy_kv_cache_blocks_inplace(
     block_views: list[torch.Tensor] = []
     seen: set[tuple[Any, ...]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
-    for cache in kv_caches:
+    if isinstance(kv_caches, Mapping):
+        layer_caches: Iterable[tuple[str | None, torch.Tensor]] = kv_caches.items()
+    else:
+        layer_caches = ((None, cache) for cache in kv_caches)
+    for layer_name, cache in layer_caches:
+        layer_num_blocks = (
+            num_blocks_by_layer.get(layer_name, num_blocks)
+            if num_blocks_by_layer is not None and layer_name is not None
+            else num_blocks
+        )
         # Layers sharing KV (cross-layer sharing) alias the same view; copy it
         # once. Hybrid models overlay layers of different kinds on one tensor,
         # so views at the same address can differ in geometry (a Mamba state
@@ -1047,27 +1063,27 @@ def copy_kv_cache_blocks_inplace(
             continue
         seen.add(key)
 
-        kernel_blocks_per_block, remainder = divmod(cache.shape[0], num_blocks)
+        kernel_blocks_per_block, remainder = divmod(cache.shape[0], layer_num_blocks)
         assert remainder == 0, (
             f"{cache.shape[0]} kernel blocks not divisible by "
-            f"{num_blocks} scheduler blocks"
+            f"{layer_num_blocks} scheduler blocks"
         )
         storage = cache.untyped_storage()
         storage_key = (cache.device, storage.data_ptr())
         scheduler_block_stride = (
             cache.stride(0) * cache.element_size() * kernel_blocks_per_block
         )
-        if storage.nbytes() == num_blocks * scheduler_block_stride:
+        if storage.nbytes() == layer_num_blocks * scheduler_block_stride:
             if storage_key in copied_storages:
                 continue
             copied_storages.add(storage_key)
             blocks = torch.empty(0, dtype=torch.uint8, device=cache.device)
             blocks.set_(storage)
-            blocks = blocks.view(num_blocks, -1)
+            blocks = blocks.view(layer_num_blocks, -1)
         else:
             # Fold virtual block splitting into the shape so that dim 0 counts
             # scheduler blocks; unflatten of dim 0 is always a view.
-            blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
+            blocks = cache.unflatten(0, (layer_num_blocks, kernel_blocks_per_block))
         block_views.append(blocks)
 
     if not block_views:

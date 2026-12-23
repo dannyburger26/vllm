@@ -24,6 +24,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -1142,6 +1143,112 @@ def generate_lookahead_block_hash_extra_keys(
     return extra_keys, mm_idx
 
 
+def _blocks_per_request_at(group, prompt_len: int, vllm_config) -> int:
+    """`max_allocated_blocks_per_request` evaluated at `prompt_len`.
+
+    Mirrors `SingleTypeKVCacheManager.max_allocated_blocks_per_request`, but
+    takes the length explicitly so pool sizing can target the real working set
+    instead of the `max_model_len` worst case. Kept local to the planner so the
+    three manager overrides -- which also back the runtime admission gate --
+    stay untouched.
+    """
+    blocks = group.manager_cls.max_admission_blocks(
+        group.manager_config,
+        group.block_size,
+        max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+        max_model_len=prompt_len,
+    )
+    if blocks is not None:
+        return blocks
+    dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+    if group.dcp_sharded and dcp_world_size > 1:
+        prompt_len = cdiv(prompt_len, dcp_world_size)
+    return cdiv(prompt_len, group.block_size)
+
+
+def plan_pool_num_blocks(
+    kv_cache_config: KVCacheConfig,
+    vllm_config: VllmConfig,
+    available_memory: int,
+    target_prompt_len: int | None = None,
+) -> list[int] | None:
+    """Split `available_memory` into one private pool per device group.
+
+    With one shared pool a request consumes the sum of every group's blocks,
+    so a group whose blocks cover few tokens (a sliding-window drafter that
+    DCP cannot scale) eats the id budget of a group whose blocks cover many.
+    Private pools remove that coupling: group `g` needs
+    `concurrency * blocks_per_request_g` blocks, and the concurrency is the
+    largest value whose total memory fits.
+
+    Returns `None` when there is nothing to split (a single device group), so
+    the legacy shared pool stays in place.
+    """
+    device_groups = [g for g in kv_cache_config.kv_cache_groups if not g.host_resident]
+    if len(device_groups) <= 1:
+        return None
+
+    if target_prompt_len is None:
+        demand = [
+            g.max_allocated_blocks_per_request(vllm_config) for g in device_groups
+        ]
+    else:
+        demand = [
+            _blocks_per_request_at(g, target_prompt_len, vllm_config)
+            for g in device_groups
+        ]
+    _demand_scale = envs.VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE
+    if not (_demand_scale > 0):
+        raise ValueError(
+            "VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE must be a positive number, "
+            f"got {_demand_scale!r}"
+        )
+    if _demand_scale != 1.0 and len(demand) > 1:
+        demand = [demand[0]] + [d * _demand_scale for d in demand[1:]]
+    # Bytes one block costs in a group: every layer keeps its own page.
+    page = [
+        sum(spec.page_size_bytes for spec in g.kv_cache_specs.values())
+        for g in device_groups
+    ]
+    per_concurrency = sum(d * p for d, p in zip(demand, page))
+    if per_concurrency <= 0:
+        return None
+
+    concurrency = available_memory // per_concurrency
+    if concurrency <= 0:
+        return None
+    # Round down so the total never exceeds `available_memory`.
+    counts = [max(1, int(concurrency * d)) for d in demand]
+
+    # Hand the truncation slack back, so the split does not leave a hole the
+    # size of one concurrency unit unused. Three passes, in this order:
+    #   1. whole concurrency units, proportionally to demand (keeps the groups
+    #      balanced, so no group becomes the new bottleneck);
+    #   2. whole blocks to whichever pool is currently the tightest -- the only
+    #      way to raise the concurrency the whole set of pools can sustain;
+    #   3. whatever is left (less than one block of the tightest pool) to the
+    #      pool with the smallest page, which fills it finest.
+    used = sum(c * p for c, p in zip(counts, page))
+    leftover = available_memory - used
+    if leftover > 0:
+        extra = leftover // per_concurrency
+        if extra > 0:
+            counts = [c + int(extra * d) for c, d in zip(counts, demand)]
+            used = sum(c * p for c, p in zip(counts, page))
+            leftover = available_memory - used
+        while leftover > 0:
+            tightest = min(range(len(counts)), key=lambda i: counts[i] / demand[i])
+            if leftover < page[tightest]:
+                break
+            counts[tightest] += 1
+            leftover -= page[tightest]
+        smallest = min(range(len(page)), key=lambda i: page[i] or float("inf"))
+        if page[smallest] > 0 and leftover >= page[smallest]:
+            counts[smallest] += int(leftover // page[smallest])
+
+    return counts
+
+
 def get_max_concurrency_for_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> float:
@@ -1162,6 +1269,19 @@ def get_max_concurrency_for_kv_cache_config(
         else:
             num_blocks_per_request += required
     limits = [kv_cache_config.num_blocks / num_blocks_per_request]
+    if kv_cache_config.pool_num_blocks_list is not None:
+        # Private pools: a request draws each group's blocks from that group's
+        # own pool, so the binding limit is the tightest pool rather than the
+        # sum over groups.
+        limits = [
+            kv_cache_config.pool_num_blocks(pool_id)
+            / group.max_allocated_blocks_per_request(vllm_config)
+            for group, pool_id in zip(
+                kv_cache_config.kv_cache_groups,
+                kv_cache_config.block_pool_ids,
+            )
+            if not group.host_resident
+        ]
     if host_blocks_per_request:
         assert kv_cache_config.hisparse_host_num_blocks is not None
         limits.append(

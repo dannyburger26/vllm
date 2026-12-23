@@ -938,6 +938,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 self.aux_output_connector.initialize_output_storage(kv_cache_config)
 
+    def _kv_num_blocks_by_layer(self) -> dict[str, int] | None:
+        """Per-layer logical block count when groups own private pools.
+
+        With private pools each group's cache is sized by its own pool, not by
+        the global ``num_blocks`` (the smallest pool), so anything that splits
+        a layer cache into scheduler blocks must use the layer's pool size.
+        Returns ``None`` for the legacy shared-pool layout.
+        """
+        kv_cache_config = self.kv_cache_config
+        if getattr(kv_cache_config, "pool_num_blocks_list", None) is None:
+            return None
+        num_blocks_by_layer: dict[str, int] = {}
+        for tensor in kv_cache_config.kv_cache_tensors:
+            num_blocks = kv_cache_config.num_blocks_of(tensor)
+            for layer_name in tensor.layers:
+                num_blocks_by_layer[layer_name] = num_blocks
+        return num_blocks_by_layer
+
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
         self.kv_block_zeroer = KVBlockZeroer(
@@ -946,6 +964,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
+            num_blocks_by_layer=self._kv_num_blocks_by_layer(),
         )
 
     @torch.inference_mode()
@@ -1451,10 +1470,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
+            num_blocks_by_layer = self._kv_num_blocks_by_layer()
+            kv_caches: Iterable[torch.Tensor] | dict[str, torch.Tensor] = (
+                self.kv_caches
+            )
+            if num_blocks_by_layer is not None and hasattr(
+                self, "kv_caches_by_layer"
+            ):
+                kv_caches = self.kv_caches_by_layer
             copy_kv_cache_blocks_inplace(
-                self.kv_caches,
+                kv_caches,
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
+                num_blocks_by_layer=num_blocks_by_layer,
             )
 
     def gather_batch_req_state(

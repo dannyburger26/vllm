@@ -764,6 +764,11 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    pool_id: int | None = None
+    """Pool whose block ids address this tensor.
+
+    `None` falls back to `int(host_resident)`, the pre-existing two-pool
+    layout (0 = device, 1 = hisparse host)."""
 
 
 class KVCacheGroupRole(StrEnum):
@@ -956,6 +961,17 @@ class KVCacheConfig:
 
     num_blocks: int
     """The number of KV cache blocks"""
+    pool_num_blocks_list: list[int] | None = field(default=None, kw_only=True)
+    """Block count of each device pool when groups own private pools.
+
+    `None` keeps the legacy layout: every device group draws from pool 0, so a
+    request consumes the sum of every group's blocks, and the groups' tensors
+    overlay the same bytes. When set, entry `i` is the size of device pool `i`
+    and each device group owns exactly one pool; `num_blocks` is then the
+    smallest entry.
+
+    Keyword-only: `kv_cache_tensors` and `kv_cache_groups` follow `num_blocks`
+    without defaults, so a defaulted field cannot sit between them."""
     kv_cache_tensors: list[KVCacheTensor]
     """How should model runner initialize the KV cache tensors for each layer;
     empty on the scheduler"""
@@ -1074,12 +1090,36 @@ class KVCacheConfig:
     def block_pool_ids(self) -> tuple[int, ...]:
         """Block pool each cache group indexes; pool 0 holds `num_blocks`.
 
-        Block IDs are unique within a pool, not across pools.
+        Block IDs are unique within a pool, not across pools. With
+        `pool_num_blocks_list` set, device groups take pools 0..n-1 one each
+        instead of sharing pool 0; host-resident groups keep sharing one pool
+        numbered after them.
         """
-        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
+        if self.pool_num_blocks_list is None:
+            return tuple(int(group.host_resident) for group in self.kv_cache_groups)
+        device_pools = len(self.pool_num_blocks_list)
+        ids: list[int] = []
+        next_device = 0
+        next_host = device_pools
+        for group in self.kv_cache_groups:
+            if group.host_resident:
+                ids.append(next_host)
+                next_host += 1
+            else:
+                assert next_device < device_pools, (
+                    "more device groups than private pools: "
+                    f"{next_device} >= {device_pools}"
+                )
+                ids.append(next_device)
+                next_device += 1
+        return tuple(ids)
 
     def pool_num_blocks(self, pool_id: int) -> int:
         """Number of blocks in pool `pool_id`, null block included."""
+        if self.pool_num_blocks_list is not None and pool_id < len(
+            self.pool_num_blocks_list
+        ):
+            return self.pool_num_blocks_list[pool_id]
         if pool_id == 0:
             return self.num_blocks
         assert self.hisparse_host_num_blocks is not None
@@ -1087,7 +1127,15 @@ class KVCacheConfig:
 
     def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
         """Blocks addressable by each cache group: its pool's size, with pool 0
-        limited to `pool0_num_blocks`."""
+        limited to `pool0_num_blocks`.
+
+        With private pools every pool is independent, so the cap on the shared
+        device pool does not apply and each group gets its own pool's size.
+        """
+        if self.pool_num_blocks_list is not None:
+            return tuple(
+                self.pool_num_blocks(pool_id) for pool_id in self.block_pool_ids
+            )
         return tuple(
             pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
             for pool_id in self.block_pool_ids
@@ -1095,7 +1143,10 @@ class KVCacheConfig:
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
-        return self.pool_num_blocks(int(tensor.host_resident))
+        pool_id = (
+            tensor.pool_id if tensor.pool_id is not None else int(tensor.host_resident)
+        )
+        return self.pool_num_blocks(pool_id)
 
     @property
     def has_mamba_layers(self) -> bool:
