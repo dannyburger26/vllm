@@ -482,6 +482,38 @@ def test_unsupported_reason_is_explicit():
         has_host_resident_group=False,
         num_gpu_blocks_override=0,
     )
+    assert "zeroing" in planner.unsupported_reason(
+        num_pipeline_stages=1,
+        has_hisparse=False,
+        has_host_resident_group=False,
+        needs_kv_cache_zeroing=True,
+    )
+
+
+def test_unsupported_reason_zeroing_gated_by_device_group_count():
+    """Zeroing blocks private pools only when groups would actually split.
+
+    The caller passes `needs_kv_cache_zeroing=False` for a single device group
+    (a Mamba/mixed-precision model there keeps the shared pool anyway), and the
+    real flag only when several device groups would be split.
+    """
+    # Single device group -> caller passes False -> no rejection.
+    assert (
+        planner.unsupported_reason(
+            num_pipeline_stages=1,
+            has_hisparse=False,
+            has_host_resident_group=False,
+            needs_kv_cache_zeroing=False,
+        )
+        is None
+    )
+    # Several device groups -> caller passes True -> explicit rejection.
+    assert "zeroing" in planner.unsupported_reason(
+        num_pipeline_stages=1,
+        has_hisparse=False,
+        has_host_resident_group=False,
+        needs_kv_cache_zeroing=True,
+    )
 
 
 def test_format_pool_plan_reports_both_lengths_and_headroom():

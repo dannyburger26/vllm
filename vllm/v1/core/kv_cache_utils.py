@@ -27,7 +27,6 @@ from vllm.utils.hashing import xxhash, xxhash_cbor
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_pool_planner import (
     GroupProfile,
-    InsufficientKVMemory,
     KVPlannerError,
     PoolEnvSettings,
     PoolPlan,
@@ -1317,7 +1316,6 @@ def build_pool_plan(
                 page_bytes=page,
                 blocks_per_request_max_model_len=d_max,
                 prefix_cacheable=bool(getattr(group, "prefix_cacheable", False)),
-                is_draft=bool(getattr(group, "is_draft", False)),
             )
         )
     plan = plan_group_pools(
@@ -1332,32 +1330,6 @@ def build_pool_plan(
     if notes:
         plan = replace(plan, warnings=tuple(notes) + plan.warnings)
     return plan
-
-
-def plan_pool_num_blocks(
-    kv_cache_config: KVCacheConfig,
-    vllm_config: VllmConfig,
-    available_memory: int,
-    target_prompt_len: int | None = None,
-) -> list[int] | None:
-    """Backward-compatible wrapper around :func:`build_pool_plan`.
-
-    Prefer ``build_pool_plan`` for the full transparent plan. Returns ``None``
-    when private pools do not apply (fewer than two device groups) or when the
-    budget cannot hold the target active concurrency (a warning is logged and
-    the caller keeps the shared pool).
-    """
-    try:
-        plan = build_pool_plan(
-            kv_cache_config,
-            vllm_config,
-            available_memory,
-            working_set_len=target_prompt_len,
-        )
-    except InsufficientKVMemory as exc:
-        logger.warning("Per-group KV pools skipped: %s", exc)
-        return None
-    return list(plan.pool_num_blocks) if plan is not None else None
 
 
 def get_max_concurrency_for_kv_cache_config(

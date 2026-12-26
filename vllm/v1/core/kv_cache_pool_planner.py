@@ -87,7 +87,6 @@ class GroupProfile:
     page_bytes: int
     blocks_per_request_max_model_len: Optional[int] = None
     prefix_cacheable: bool = False
-    is_draft: bool = False
     host_resident: bool = False
 
 
@@ -896,8 +895,15 @@ def unsupported_reason(
     has_host_resident_group: bool,
     extensible_kv_cache: bool = False,
     num_gpu_blocks_override: Optional[int] = None,
+    needs_kv_cache_zeroing: bool = False,
 ) -> Optional[str]:
-    """Return why per-group private pools cannot be used, or ``None``."""
+    """Return why per-group private pools cannot be used, or ``None``.
+
+    ``needs_kv_cache_zeroing`` covers every layout whose worker-side block
+    metadata is block-id-only and not yet pool-tagged: Mamba layers,
+    mixed-precision KV caches, and the partial hash hits / CoW copies that
+    imply a Mamba group.
+    """
     if num_pipeline_stages != 1:
         return (
             f"pipeline stages = {num_pipeline_stages} (only a single stage is "
@@ -911,4 +917,9 @@ def unsupported_reason(
         return "extensible KV cache is enabled"
     if num_gpu_blocks_override is not None:
         return "num_gpu_blocks_override is set"
+    if needs_kv_cache_zeroing:
+        return (
+            "the model needs worker-side KV cache zeroing (Mamba layers, "
+            "mixed-precision KV cache, or partial hash hits)"
+        )
     return None

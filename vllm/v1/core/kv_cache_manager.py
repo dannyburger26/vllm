@@ -241,7 +241,6 @@ class KVCacheManager:
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
-        self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
         self.watermark_blocks_by_pool = {
             pool_id: int(watermark * pool.num_gpu_blocks)
             for pool_id, pool in self.block_pools.items()
