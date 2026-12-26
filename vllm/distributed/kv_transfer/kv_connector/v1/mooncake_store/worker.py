@@ -2341,6 +2341,17 @@ class MooncakeStoreWorker:
         assert self.store is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
+        # The worker's groups are the prefix-cacheable subset at resolved
+        # DCP block sizes; map through layer names to the original config
+        # group so each group resolves its own pool (private pools make
+        # `int(group.host_resident)` wrong for every device group but pool 0).
+        layer_to_group_id = {
+            layer_name: group_id
+            for group_id, config_group in enumerate(
+                self._kv_cache_config.kv_cache_groups
+            )
+            for layer_name in config_group.layer_names
+        }
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             layer_names = group.layer_names
             group_tensors = [kv_caches[name] for name in layer_names]
@@ -2359,7 +2370,15 @@ class MooncakeStoreWorker:
                     )
                 if not group.host_resident:
                     self._device_regions[addr] = length
-            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
+            group_id = (
+                layer_to_group_id.get(layer_names[0]) if layer_names else None
+            )
+            pool_id = (
+                self._kv_cache_config.block_pool_ids[group_id]
+                if group_id is not None
+                else int(group.host_resident)
+            )
+            num_blocks = self._kv_cache_config.pool_num_blocks(pool_id)
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )

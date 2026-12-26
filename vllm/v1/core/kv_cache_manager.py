@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -187,6 +187,31 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        # Every pool the coordinator owns; `block_pool` above is the legacy
+        # pool-0 alias and must not be used for admission, usage, events or
+        # eviction once groups own private pools.
+        self.block_pools = self.coordinator.block_pools
+        self._pool_ids = tuple(sorted(self.block_pools))
+        self.pool_id_by_group = tuple(kv_cache_config.block_pool_ids)
+        self._raw_pool_ids = set(self.pool_id_by_group)
+        # Legacy shared-pool layouts check every group's demand (including
+        # host-resident groups) against pool 0; `block_pool_ids` still reports
+        # the host sentinel as 1, so map raw ids to accounting pools below.
+        self._legacy_shared_pool = kv_cache_config.pool_num_blocks_list is None
+        # Block-scoped worker metadata (zeroing ids / CoW copies) is still
+        # `block_id`-only and broadcast across layers. Without a pool tag the
+        # same id in another pool could be cleared or overwritten, so fail
+        # closed for layouts that rely on that metadata until it is tagged.
+        if len(self._pool_ids) > 1 and (
+            kv_cache_config.needs_kv_cache_zeroing
+            or getattr(self.coordinator, "enable_partial_hash_hits", False)
+            or kv_cache_config.has_mamba_layers
+        ):
+            raise RuntimeError(
+                "Per-group KV pools are not yet supported for layouts that need "
+                "block zeroing or CoW copies: block ids are only unique within "
+                "a pool and the worker metadata is not pool-tagged."
+            )
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
         self.retained_hit_group_ids = tuple(
@@ -217,6 +242,10 @@ class KVCacheManager:
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        self.watermark_blocks_by_pool = {
+            pool_id: int(watermark * pool.num_gpu_blocks)
+            for pool_id, pool in self.block_pools.items()
+        }
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(
@@ -236,15 +265,47 @@ class KVCacheManager:
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
 
+    def usage_by_pool(self) -> dict[int, float]:
+        """KV cache usage (0.0-1.0) of every pool."""
+        return {
+            pool_id: self.block_pools[pool_id].get_usage()
+            for pool_id in self._pool_ids
+        }
+
+    def get_num_free_blocks(self, pool_id: int | None = None) -> int:
+        """Free blocks in one pool; `None` keeps the legacy pool-0 meaning."""
+        if pool_id is not None:
+            return self.block_pools[pool_id].get_num_free_blocks()
+        return self.block_pool.get_num_free_blocks()
+
+    def get_num_free_blocks_by_pool(self) -> dict[int, int]:
+        """Free blocks of every pool, keyed by pool id."""
+        return {
+            pool_id: self.block_pools[pool_id].get_num_free_blocks()
+            for pool_id in self._pool_ids
+        }
+
+    def pool_id_for_group(self, group_id: int) -> int:
+        """Pool whose capacity backs `group_id`'s demand.
+
+        For legacy shared-pool layouts this is pool 0 for every group,
+        including host-resident groups (the historical host-capacity sentinel).
+        """
+        return self.coordinator.allocation_pool_id_for_group(group_id)
+
     @property
     def usage(self) -> float:
         """Get the KV cache usage.
+
+        With more than one pool the tightest pool is the occupancy that can
+        block admission, so the reported usage is the maximum pool usage.
+        The single-pool layout returns the same value as before.
 
         Returns:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        return self.block_pool.get_usage()
+        return max(self.usage_by_pool().values(), default=0.0)
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -297,9 +358,21 @@ class KVCacheManager:
         # The last token is always recomputed.
         max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
         num_blocks = num_tokens // block_size
-        while num_blocks < max_blocks and self.block_pool.get_cached_block(
-            block_hashes[num_blocks], self.prefix_probe_group_ids
-        ):
+        probe_managers = [
+            self.coordinator.single_type_managers[group_id]
+            for group_id in self.prefix_probe_group_ids
+        ]
+        while num_blocks < max_blocks:
+            block_hash = block_hashes[num_blocks]
+            # Each probe group is looked up in the pool that owns it, so a
+            # probe group outside pool 0 is not silently missed.
+            if not all(
+                manager.block_pool.get_cached_block(
+                    block_hash, [manager.kv_cache_group_id]
+                )
+                for manager in probe_managers
+            ):
+                break
             num_blocks += 1
         return num_blocks * block_size
 
@@ -427,6 +500,58 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    def _watermark_by_pool(
+        self, request: Request, has_scheduled_reqs: bool
+    ) -> dict[int, int]:
+        """Per-pool watermark: applied to waiting/preempted requests only, and
+        only when at least one request is already scheduled."""
+        if has_scheduled_reqs and request.status in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        ):
+            return {
+                pool_id: self.watermark_blocks_by_pool.get(pool_id, 0)
+                for pool_id in self._pool_ids
+            }
+        return dict.fromkeys(self._pool_ids, 0)
+
+    def _reserved_by_pool(
+        self, reserved_blocks: int | Mapping[int, int]
+    ) -> dict[int, int]:
+        """Normalize reserved blocks to every pool.
+
+        A mapping is the precise form. The legacy scalar is kept for the
+        single-pool layout; with private pools it is applied conservatively to
+        every pool so an untyped reservation can never over-admit.
+        """
+        if isinstance(reserved_blocks, Mapping):
+            if self._legacy_shared_pool:
+                # Legacy layouts expose raw host group ids (1) through
+                # `block_pool_ids`, while admission has only pool 0. Fold every
+                # raw group reservation into pool 0 so a host reservation
+                # still protects pool 0's free blocks instead of raising.
+                unknown = set(reserved_blocks) - (
+                    set(self._pool_ids) | self._raw_pool_ids
+                )
+                if unknown:
+                    raise ValueError(
+                        "reserved_blocks names unknown KV cache pools: "
+                        f"{sorted(unknown)}"
+                    )
+                total = sum(int(value) for value in reserved_blocks.values())
+                return {self._pool_ids[0]: total}
+            unknown = set(reserved_blocks) - set(self._pool_ids)
+            if unknown:
+                raise ValueError(
+                    "reserved_blocks names unknown KV cache pools: "
+                    f"{sorted(unknown)}"
+                )
+            return {
+                pool_id: int(reserved_blocks.get(pool_id, 0))
+                for pool_id in self._pool_ids
+            }
+        return dict.fromkeys(self._pool_ids, int(reserved_blocks))
+
     def allocate_slots(
         self,
         request: Request,
@@ -438,7 +563,7 @@ class KVCacheManager:
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
-        reserved_blocks: int = 0,
+        reserved_blocks: int | Mapping[int, int] = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
@@ -569,41 +694,42 @@ class KVCacheManager:
             self.max_model_len,
         )
 
-        watermark_blocks = 0
-        # The watermark is applied to waiting/preempted requests only, and only
-        # when there's at least one request already scheduled.
-        if has_scheduled_reqs and request.status in (
-            RequestStatus.WAITING,
-            RequestStatus.PREEMPTED,
-        ):
-            watermark_blocks = self.watermark_blocks
+        watermark_by_pool = self._watermark_by_pool(request, has_scheduled_reqs)
+        reserved_by_pool = self._reserved_by_pool(reserved_blocks)
 
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
-        full_sequence_shortfall = 0
+        full_sequence_shortfall: dict[int, int] = {}
         if full_sequence_must_fit:
-            # First check whether the full request sequence fits.
+            # First check whether the full request sequence fits in each pool.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=full_num_tokens,
-                new_computed_blocks=new_computed_block_list,
-                num_encoder_tokens=num_encoder_tokens,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=full_num_tokens,
-                apply_admission_cap=True,
-                prefill_end=prefill_end,
-                num_prompt_tokens=request.num_prompt_tokens,
+            full_required_by_pool = (
+                self.coordinator.get_num_blocks_to_allocate_by_pool(
+                    request_id=request.request_id,
+                    num_tokens=full_num_tokens,
+                    new_computed_blocks=new_computed_block_list,
+                    num_encoder_tokens=num_encoder_tokens,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=full_num_tokens,
+                    apply_admission_cap=True,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=request.num_prompt_tokens,
+                )
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
-            full_sequence_shortfall = (
-                required_blocks - self.block_pool.get_num_free_blocks()
-            )
-            if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
+            free_now = self.get_num_free_blocks_by_pool()
+            for pool_id in self._pool_ids:
+                required_blocks = (
+                    full_required_by_pool.get(pool_id, 0)
+                    + watermark_by_pool[pool_id]
+                )
+                shortfall = required_blocks - free_now[pool_id]
+                if shortfall > 0:
+                    full_sequence_shortfall[pool_id] = shortfall
+            if full_sequence_shortfall and self.reclaim_blocks is None:
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -626,7 +752,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+        required_by_pool = self.coordinator.get_num_blocks_to_allocate_by_pool(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -641,19 +767,32 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
-        deficit = required_blocks - available_blocks
-        if full_sequence_shortfall > 0:
-            deficit = max(deficit, full_sequence_shortfall)
+        # Every pool must hold its own share; a request's demands across pools
+        # are never summed against one pool's free count.
+        free_by_pool = self.get_num_free_blocks_by_pool()
+        deficit_by_pool: dict[int, int] = {}
+        for pool_id in self._pool_ids:
+            available_blocks = free_by_pool[pool_id] - reserved_by_pool[pool_id]
+            required_blocks = required_by_pool.get(pool_id, 0) + watermark_by_pool[pool_id]
+            deficit = required_blocks - available_blocks
+            full_shortfall = full_sequence_shortfall.get(pool_id, 0)
+            if full_shortfall > 0:
+                deficit = max(deficit, full_shortfall)
+            if deficit > 0:
+                deficit_by_pool[pool_id] = deficit
         # Blocks taken by the hook could evict this request's untouched hits.
-        if deficit > 0 and (
+        if deficit_by_pool and (
             self.reclaim_blocks is None
             or any(new_computed_block_list)
             or not self.reclaim_blocks(
                 request.request_id,
-                deficit,
-                available_blocks - watermark_blocks,
+                max(deficit_by_pool.values()),
+                min(
+                    free_by_pool[pool_id]
+                    - reserved_by_pool[pool_id]
+                    - watermark_by_pool[pool_id]
+                    for pool_id in self._pool_ids
+                ),
             )
         ):
             return None
@@ -754,14 +893,38 @@ class KVCacheManager:
         """
         return self.coordinator.pop_blocks_for_free(request)
 
-    def evict_blocks(self, block_ids: set[int]) -> None:
+    def evict_blocks(
+        self,
+        block_ids: set[int] | Mapping[int, set[int] | Sequence[int]],
+    ) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 
-        Args:
-            block_ids: Set of block IDs to evict from cache.
-
+        Block IDs are only unique within a pool. With private pools pass
+        `{pool_id: block_ids}` for exact eviction. The legacy flat set keeps
+        its single-pool (pool 0) meaning; on a multi-pool layout a flat set is
+        treated conservatively as matching every pool that owns that block ID
+        (only hashes are dropped; live block contents are untouched), never as
+        a pool-0-only lookup.
         """
-        self.block_pool.evict_blocks(block_ids)
+        if isinstance(block_ids, Mapping):
+            unknown = set(block_ids) - set(self._pool_ids)
+            if unknown:
+                raise ValueError(
+                    "evict_blocks names unknown KV cache pools: "
+                    f"{sorted(unknown)}"
+                )
+            for pool_id, ids in block_ids.items():
+                if ids:
+                    self.block_pools[pool_id].evict_blocks(set(ids))
+            return
+        if len(self._pool_ids) == 1:
+            self.block_pool.evict_blocks(block_ids)
+            return
+        for pool_id in self._pool_ids:
+            pool = self.block_pools[pool_id]
+            self.block_pools[pool_id].evict_blocks(
+                {block_id for block_id in block_ids if block_id < pool.num_gpu_blocks}
+            )
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -787,7 +950,13 @@ class KVCacheManager:
             A list of KV cache events.
 
         """
-        events = self.block_pool.take_events()
+        events: list[KVCacheEvent] = []
+        for pool_id in self._pool_ids:
+            # Preserve each pool's own event order; dropping a later pool's
+            # AllBlocksCleared would move an earlier BlockStored past it in
+            # the concatenated stream. Consumers treat repeated clear events
+            # as idempotent.
+            events.extend(self.block_pools[pool_id].take_events())
         for event in events:
             if not isinstance(event, BlockStored):
                 continue
@@ -914,10 +1083,20 @@ class KVCacheManager:
         return self.create_kv_cache_blocks(tuple(truncated))
 
     def take_new_block_ids(self) -> list[int]:
-        """Drain and return new attention block IDs for zeroing."""
+        """Drain and return new attention block IDs for zeroing.
+
+        With private pools the block IDs are only unique within a pool and the
+        scheduler/worker zeroing metadata is not pool-tagged yet, so fail
+        closed instead of clearing the same ID in another pool.
+        """
         ids: list[int] = []
         for mgr in self.coordinator.single_type_managers:
             ids.extend(mgr.take_new_block_ids())
+        if ids and len(self._pool_ids) > 1:
+            raise RuntimeError(
+                "Per-group KV pools need pool-tagged zeroing metadata; "
+                "new block IDs from different pools cannot be flattened."
+            )
         return ids
 
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
@@ -941,6 +1120,13 @@ class KVCacheManager:
         pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
         for mgr in self.coordinator.single_type_managers:
             pending_copies.extend(mgr.take_pending_cow_copies())
+        if pending_copies and len(self._pool_ids) > 1:
+            # A copy belongs to one group's pool; the worker applies flat
+            # (src, dst) IDs to every layer, which would alias other pools.
+            raise RuntimeError(
+                "Per-group KV pools need group-tagged block copy metadata; "
+                "CoW copies cannot be applied across pools."
+            )
         copies = [
             KVCacheBlockCopy(
                 src_block_id=source_block.block_id,

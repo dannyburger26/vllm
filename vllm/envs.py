@@ -19,6 +19,12 @@ if TYPE_CHECKING:
     VLLM_PER_GROUP_KV_POOLS: bool = False
     VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN: int | None = None
     VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE: float = 1.0
+    VLLM_PER_GROUP_KV_POOLS_WORKING_SET_LEN: int | None = None
+    VLLM_PER_GROUP_KV_POOLS_ACTIVE_HEADROOM: int = 0
+    VLLM_PER_GROUP_KV_POOLS_CACHE_HEADROOM_WEIGHTS: str | None = None
+    VLLM_PER_GROUP_KV_POOLS_CACHE_HEADROOM_REQUESTS: str | None = None
+    VLLM_PER_GROUP_KV_POOLS_ALLOW_BELOW_MAX_MODEL_LEN: bool = False
+    VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
@@ -660,14 +666,49 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_PER_GROUP_KV_POOLS", "0"
     )
     == "1",
-    # Prompt length used to size the per-group pools; 0/unset means max_model_len.
+    # Deprecated alias of VLLM_PER_GROUP_KV_POOLS_WORKING_SET_LEN (kept for
+    # existing deployments; logs a warning and only guarantees concurrency at
+    # that length). 0/unset means max_model_len.
     "VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN": lambda: (
         int(os.getenv("VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN", "0")) or None
     ),
-    # Scale applied to non-main group demand when splitting the per-group pools.
+    # Deprecated: used to scale non-main group demand when splitting pools.
+    # Ignored now (real demand is never scaled); logs a warning when != 1.
     "VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE": lambda: float(
         os.getenv("VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE", "1") or "1"
     ),
+    # Real working-set sequence length used to size the per-group pools;
+    # 0/unset means max_model_len (the safe worst-case default). Setting it
+    # below max_model_len requires ALLOW_BELOW_MAX_MODEL_LEN=1 and only
+    # guarantees concurrency up to this length.
+    "VLLM_PER_GROUP_KV_POOLS_WORKING_SET_LEN": lambda: (
+        int(os.getenv("VLLM_PER_GROUP_KV_POOLS_WORKING_SET_LEN", "0")) or None
+    ),
+    # Extra active requests over max_num_seqs to size pools for.
+    "VLLM_PER_GROUP_KV_POOLS_ACTIVE_HEADROOM": lambda: int(
+        os.getenv("VLLM_PER_GROUP_KV_POOLS_ACTIVE_HEADROOM", "0") or "0"
+    ),
+    # Optional comma-separated per-device-group weights for distributing
+    # prefix-cache headroom; default gives headroom only to prefix-cacheable
+    # groups (e.g. the main group, not a non-cacheable drafter).
+    "VLLM_PER_GROUP_KV_POOLS_CACHE_HEADROOM_WEIGHTS": lambda: (
+        os.getenv("VLLM_PER_GROUP_KV_POOLS_CACHE_HEADROOM_WEIGHTS") or None
+    ),
+    # Optional comma-separated per-device-group prefix-cache headroom in
+    # request-equivalents (mutually exclusive with the weights above).
+    "VLLM_PER_GROUP_KV_POOLS_CACHE_HEADROOM_REQUESTS": lambda: (
+        os.getenv("VLLM_PER_GROUP_KV_POOLS_CACHE_HEADROOM_REQUESTS") or None
+    ),
+    # Explicit opt-in to size for a working set shorter than max_model_len.
+    "VLLM_PER_GROUP_KV_POOLS_ALLOW_BELOW_MAX_MODEL_LEN": lambda: os.getenv(
+        "VLLM_PER_GROUP_KV_POOLS_ALLOW_BELOW_MAX_MODEL_LEN", "0"
+    ) == "1",
+    # Explicit opt-in for warning + shared-pool fallback when private pools
+    # are unsupported or cannot fit the requested policy. Disabled by
+    # default: enabling per-group pools fails fast on those errors.
+    "VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK": lambda: os.getenv(
+        "VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK", "0"
+    ) == "1",
     # Controls PyTorch float32 matmul precision mode within vLLM workers.
     # Valid options mirror torch.set_float32_matmul_precision
     "VLLM_FLOAT32_MATMUL_PRECISION": env_with_choices(

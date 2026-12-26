@@ -946,15 +946,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         a layer cache into scheduler blocks must use the layer's pool size.
         Returns ``None`` for the legacy shared-pool layout.
         """
-        kv_cache_config = self.kv_cache_config
-        if getattr(kv_cache_config, "pool_num_blocks_list", None) is None:
-            return None
-        num_blocks_by_layer: dict[str, int] = {}
-        for tensor in kv_cache_config.kv_cache_tensors:
-            num_blocks = kv_cache_config.num_blocks_of(tensor)
-            for layer_name in tensor.layers:
-                num_blocks_by_layer[layer_name] = num_blocks
-        return num_blocks_by_layer
+        return self.kv_cache_config.num_blocks_by_layer()
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""

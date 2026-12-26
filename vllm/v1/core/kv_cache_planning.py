@@ -22,8 +22,15 @@ from vllm.v1.core.kv_cache_config_builder import (
     KVCacheConfigBuilder,
     get_kv_cache_config_builder,
 )
+from vllm.v1.core.kv_cache_pool_planner import (
+    KVPlannerError,
+    format_pool_plan,
+    resolve_shared_fallback,
+    unsupported_reason,
+)
 from vllm.v1.core.kv_cache_utils import (
     _kv_cache_device_name,
+    build_pool_plan,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -1447,64 +1454,60 @@ def plan_kv_cache(
     # stage must agree on block ids, and a per-group split would break that.
     # `global_kv_cache_groups` is the whole model's groups, which is non-empty
     # for every real model -- it is NOT a "nothing to do" signal.
+    # The unsupported-layout preconditions live in the pure planner module so
+    # every skip reason is explicit and unit-testable.
     pool_num_blocks_list: list[int] | None = None
     if envs.VLLM_PER_GROUP_KV_POOLS:
-        skip = None
-        if len(stage_layers) != 1:
-            skip = f"pipeline stages = {len(stage_layers)} (need 1)"
-        elif vllm_config.attention_config.hisparse_config is not None:
-            skip = "HiSparse is enabled"
-        elif any(g.host_resident for g in groups_per_stage[0]):
-            skip = "a host-resident group is present"
-        if skip is not None:
-            logger.warning(
-                "VLLM_PER_GROUP_KV_POOLS=1 but private pools are skipped: %s",
-                skip,
-            )
-        else:
-            from vllm.v1.core.kv_cache_utils import (
-                _blocks_per_request_at,
-                plan_pool_num_blocks,
-            )
-
+        allow_shared_fallback = bool(
+            envs.VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK
+        )
+        skip = unsupported_reason(
+            num_pipeline_stages=len(stage_layers),
+            has_hisparse=vllm_config.attention_config.hisparse_config is not None,
+            has_host_resident_group=any(
+                g.host_resident for g in groups_per_stage[0]
+            ),
+            extensible_kv_cache=bool(
+                getattr(
+                    vllm_config.cache_config, "enable_extensible_kv_cache", False
+                )
+            ),
+            num_gpu_blocks_override=getattr(
+                vllm_config.cache_config, "num_gpu_blocks_override", None
+            ),
+        )
+        try:
+            if skip is not None:
+                raise KVPlannerError(
+                    f"per-group KV pools are not supported: {skip}"
+                )
             probe = builder.get_kv_cache_config_from_groups(
                 vllm_config, groups_per_stage[0], num_blocks
             )
-            _target_len = envs.VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN
-            pool_num_blocks_list = plan_pool_num_blocks(
-                probe, vllm_config, stage_memory[0], _target_len
+            pool_plan = build_pool_plan(probe, vllm_config, stage_memory[0])
+        except KVPlannerError as exc:
+            # Fail fast by default; only an explicit opt-in degrades to the
+            # shared pool, with the concrete reason in the warning.
+            message = resolve_shared_fallback(
+                exc, allow_shared_fallback=allow_shared_fallback
             )
-            if pool_num_blocks_list is None:
+            logger.warning(
+                "VLLM_PER_GROUP_KV_POOLS=1 but private pools are skipped "
+                "(VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK=1): %s",
+                message,
+            )
+        else:
+            if pool_plan is None:
                 logger.warning(
-                    "VLLM_PER_GROUP_KV_POOLS=1 but there is only one device "
-                    "group, so the shared pool stays."
+                    "VLLM_PER_GROUP_KV_POOLS=1 but there is only one "
+                    "device KV cache group, so the shared pool stays."
                 )
             else:
+                pool_num_blocks_list = list(pool_plan.pool_num_blocks)
                 num_blocks = min(pool_num_blocks_list)
-                _max_seqs = vllm_config.scheduler_config.max_num_seqs
-                _concurrency = min(
-                    nb / d
-                    for d, nb in zip(
-                        [
-                            (
-                                _blocks_per_request_at(g, _target_len, vllm_config)
-                                if _target_len is not None
-                                else g.max_allocated_blocks_per_request(vllm_config)
-                            )
-                            for g in probe.kv_cache_groups
-                        ],
-                        pool_num_blocks_list,
-                    )
-                )
                 logger.info(
-                    "Per-group KV pools enabled: %s blocks per pool, "
-                    "%.1f concurrent (prompt_len=%s, max_num_seqs=%d -> "
-                    "%.1f requests of cache headroom)",
-                    pool_num_blocks_list,
-                    _concurrency,
-                    _target_len or "max_model_len",
-                    _max_seqs,
-                    _concurrency - _max_seqs,
+                    "Per-group KV pools enabled:\n%s",
+                    format_pool_plan(pool_plan),
                 )
 
     stage_configs: list[KVCacheConfig] = []

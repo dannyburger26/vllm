@@ -409,10 +409,23 @@ class Scheduler(SchedulerInterface):
             if self.num_spec_tokens
             else 0
         )
+        self._spec_decode_step_blocks_by_pool: dict[int, int] = {}
+        for group_id, manager in enumerate(
+            self.kv_cache_manager.coordinator.single_type_managers
+        ):
+            if isinstance(manager, MambaManager):
+                continue
+            pool_id = (
+                self.kv_cache_manager.coordinator.allocation_pool_id_for_group(
+                    group_id
+                )
+            )
+            self._spec_decode_step_blocks_by_pool[pool_id] = (
+                self._spec_decode_step_blocks_by_pool.get(pool_id, 0)
+                + cdiv(num_spec_decode_tokens, manager.block_size)
+            )
         self._spec_decode_step_blocks = sum(
-            cdiv(num_spec_decode_tokens, manager.block_size)
-            for manager in self.kv_cache_manager.coordinator.single_type_managers
-            if not isinstance(manager, MambaManager)
+            self._spec_decode_step_blocks_by_pool.values()
         )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
@@ -536,7 +549,9 @@ class Scheduler(SchedulerInterface):
         # Parked async KV loads can number thousands, so theirs are cached until
         # they are scheduled; prefill chunks are few and summed on demand.
         self._inflight_prefills: set[Request] = set()
-        self._parked_reservations: dict[Request, int] = {}
+        self._parked_reservations: dict[Request, dict[int, int]] = {}
+        self._parked_reserved_blocks_by_pool: dict[int, int] = {}
+        # Legacy scalar, kept as the sum of the per-pool reservations.
         self._parked_reserved_blocks = 0
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
@@ -1625,17 +1640,17 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
-                reserved_blocks = 0
+                reserved_blocks: int | dict[int, int] = 0
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
                     # plus its own spec decode step blocks, to avoid deadlock and
-                    # predictable preemptions.
-                    reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
-                        + self._spec_decode_step_blocks
-                    )
+                    # predictable preemptions. Reservations are per pool so each
+                    # pool is checked against the blocks it actually protects.
+                    reserved_blocks = self._inflight_prefill_reserved_blocks_by_pool()
+                    for pool_id, blocks in self._spec_decode_step_blocks_by_pool.items():
+                        reserved_blocks[pool_id] = reserved_blocks.get(pool_id, 0) + blocks
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -3993,13 +4008,13 @@ class Scheduler(SchedulerInterface):
             self.kv_checksum.request_finished(request, kv_xfer_params)
         return delay_free or partial_tail_delay, kv_xfer_params
 
-    def _request_remaining_blocks(self, request: Request) -> int:
-        """Blocks `request` still needs to hold its full sequence and be promoted."""
+    def _request_remaining_blocks_by_pool(self, request: Request) -> dict[int, int]:
+        """Per-pool blocks `request` still needs to hold its full sequence."""
         full_num_tokens = min(request.num_tokens, self.max_model_len)
         num_tokens = full_num_tokens
         if self.num_spec_tokens:
             num_tokens += 1 + self.num_spec_tokens + self.num_lookahead_tokens
-        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
+        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate_by_pool(
             request_id=request.request_id,
             num_tokens=num_tokens,
             new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
@@ -4012,6 +4027,10 @@ class Scheduler(SchedulerInterface):
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
+    def _request_remaining_blocks(self, request: Request) -> int:
+        """Blocks `request` still needs to hold its full sequence and be promoted."""
+        return sum(self._request_remaining_blocks_by_pool(request).values())
+
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
         kv_fetch_stages = self._kv_fetch_stages
         if kv_fetch_stages is not None:
@@ -4021,6 +4040,14 @@ class Scheduler(SchedulerInterface):
             if stage is not None:
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
+
+    def _inflight_prefill_reserved_blocks_by_pool(self) -> dict[int, int]:
+        """Per-pool blocks in-flight prefills still need to finish."""
+        totals = dict(self._parked_reserved_blocks_by_pool)
+        for req in self._inflight_prefills:
+            for pool_id, blocks in self._request_remaining_blocks_by_pool(req).items():
+                totals[pool_id] = totals.get(pool_id, 0) + blocks
+        return totals
 
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
@@ -4035,13 +4062,32 @@ class Scheduler(SchedulerInterface):
             # HiSparse's depends on free host blocks, so it is summed on demand.
             self._inflight_prefills.add(request)
             return
-        blocks = self._request_remaining_blocks(request)
-        cached = self._parked_reservations.get(request, 0)
-        self._parked_reserved_blocks += blocks - cached
+        blocks = self._request_remaining_blocks_by_pool(request)
+        cached = self._parked_reservations.get(request, {})
+        for pool_id in set(blocks) | set(cached):
+            delta = blocks.get(pool_id, 0) - cached.get(pool_id, 0)
+            if delta:
+                self._parked_reserved_blocks_by_pool[pool_id] = (
+                    self._parked_reserved_blocks_by_pool.get(pool_id, 0) + delta
+                )
+        self._parked_reserved_blocks = sum(
+            self._parked_reserved_blocks_by_pool.values()
+        )
         self._parked_reservations[request] = blocks
 
     def _unreserve_parked(self, request: Request) -> None:
-        self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
+        blocks = self._parked_reservations.pop(request, None)
+        if blocks is None:
+            return
+        for pool_id, num_blocks in blocks.items():
+            remaining = self._parked_reserved_blocks_by_pool.get(pool_id, 0) - num_blocks
+            if remaining:
+                self._parked_reserved_blocks_by_pool[pool_id] = remaining
+            else:
+                self._parked_reserved_blocks_by_pool.pop(pool_id, None)
+        self._parked_reserved_blocks = sum(
+            self._parked_reserved_blocks_by_pool.values()
+        )
 
     def _load_restores_replay_window(self, request: Request, end_token: int) -> bool:
         """Whether the KV connector's load for `request` restores every DSV41

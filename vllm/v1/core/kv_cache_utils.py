@@ -7,7 +7,7 @@ import math
 import os
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -25,6 +25,17 @@ from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_pool_planner import (
+    GroupProfile,
+    InsufficientKVMemory,
+    KVPlannerError,
+    PoolEnvSettings,
+    PoolPlan,
+    PoolPlanPolicy,
+    plan_group_pools,
+    resolve_pool_policy,
+    validate_pool_plan_policy,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -1146,11 +1157,14 @@ def generate_lookahead_block_hash_extra_keys(
 def _blocks_per_request_at(group, prompt_len: int, vllm_config) -> int:
     """`max_allocated_blocks_per_request` evaluated at `prompt_len`.
 
-    Mirrors `SingleTypeKVCacheManager.max_allocated_blocks_per_request`, but
-    takes the length explicitly so pool sizing can target the real working set
-    instead of the `max_model_len` worst case. Kept local to the planner so the
-    three manager overrides -- which also back the runtime admission gate --
-    stay untouched.
+    Demand is the manager's real per-request bound at `prompt_len`, never a
+    scaled estimate. Managers that recycle blocks (sliding window, DFlash,
+    chunked local, HiSparse device) expose it through `max_admission_blocks`.
+    Managers with a fixed bound (Mamba state, cross-attention, ring buffers,
+    HiSparse hot buffers) override `max_allocated_blocks_per_request` without
+    implementing `max_admission_blocks`; their bound is prompt-length
+    independent, so reuse it instead of falling through to a prompt-sized
+    estimate.
     """
     blocks = group.manager_cls.max_admission_blocks(
         group.manager_config,
@@ -1160,10 +1174,164 @@ def _blocks_per_request_at(group, prompt_len: int, vllm_config) -> int:
     )
     if blocks is not None:
         return blocks
+    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+
+    alloc_fn = group.manager_cls.max_allocated_blocks_per_request
+    base_alloc_fn = SingleTypeKVCacheManager.max_allocated_blocks_per_request
+    if getattr(alloc_fn, "__func__", alloc_fn) is not getattr(
+        base_alloc_fn, "__func__", base_alloc_fn
+    ):
+        return group.max_allocated_blocks_per_request(vllm_config)
     dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
     if group.dcp_sharded and dcp_world_size > 1:
         prompt_len = cdiv(prompt_len, dcp_world_size)
     return cdiv(prompt_len, group.block_size)
+
+
+def _group_block_bytes(group, vllm_config: VllmConfig) -> int:
+    """Real bytes one block of `group` occupies in the device backing."""
+    from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
+
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    return _get_kv_cache_bytes_per_block([group], layout)
+
+
+def _read_pool_env(name: str):
+    """Read one envs.py entry, converting parse errors to KVPlannerError."""
+    try:
+        return getattr(envs, name)
+    except (TypeError, ValueError) as exc:
+        raise KVPlannerError(f"invalid value for {name}: {exc}") from exc
+
+
+def build_pool_plan_policy(
+    vllm_config: VllmConfig, *, working_set_len: int | None = None
+) -> tuple[PoolPlanPolicy, list[str]]:
+    """Build the explicit per-group pool policy from environment settings."""
+    settings = PoolEnvSettings(
+        per_group_pools=bool(_read_pool_env("VLLM_PER_GROUP_KV_POOLS")),
+        prompt_len=_read_pool_env("VLLM_PER_GROUP_KV_POOLS_PROMPT_LEN"),
+        demand_scale=_read_pool_env("VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE"),
+        working_set_len=_read_pool_env("VLLM_PER_GROUP_KV_POOLS_WORKING_SET_LEN"),
+        active_headroom=_read_pool_env("VLLM_PER_GROUP_KV_POOLS_ACTIVE_HEADROOM"),
+        cache_headroom_weights=_read_pool_env(
+            "VLLM_PER_GROUP_KV_POOLS_CACHE_HEADROOM_WEIGHTS"
+        ),
+        cache_headroom_requests=_read_pool_env(
+            "VLLM_PER_GROUP_KV_POOLS_CACHE_HEADROOM_REQUESTS"
+        ),
+        allow_below_max_model_len=bool(
+            _read_pool_env("VLLM_PER_GROUP_KV_POOLS_ALLOW_BELOW_MAX_MODEL_LEN")
+        ),
+        allow_shared_fallback=bool(
+            _read_pool_env("VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK")
+        ),
+    )
+    policy, notes = resolve_pool_policy(
+        settings,
+        max_model_len=vllm_config.model_config.max_model_len,
+        max_num_seqs=int(vllm_config.scheduler_config.max_num_seqs),
+        working_set_len=working_set_len,
+    )
+    for note in notes:
+        logger.warning_once("%s", note)
+    return policy, notes
+
+
+def build_pool_plan(
+    kv_cache_config: KVCacheConfig,
+    vllm_config: VllmConfig,
+    available_memory: int,
+    *,
+    working_set_len: int | None = None,
+    policy: PoolPlanPolicy | None = None,
+    block_bytes: Sequence[int] | None = None,
+) -> PoolPlan | None:
+    """Build the explicit per-group pool plan.
+
+    Returns ``None`` when fewer than two device groups exist (the legacy
+    shared pool already is optimal). Raises :class:`InsufficientKVMemory`
+    when the budget cannot hold the target active concurrency and
+    :class:`KVPlannerError` for invalid configuration/policy.
+    """
+    max_model_len = vllm_config.model_config.max_model_len
+    notes: list[str] = []
+    if policy is None:
+        policy, notes = build_pool_plan_policy(
+            vllm_config, working_set_len=working_set_len
+        )
+    elif working_set_len is not None:
+        ws_policy, ws_notes = resolve_pool_policy(
+            PoolEnvSettings(),
+            max_model_len=max_model_len,
+            max_num_seqs=int(vllm_config.scheduler_config.max_num_seqs),
+            working_set_len=working_set_len,
+        )
+        policy = replace(
+            policy,
+            working_set_len=ws_policy.working_set_len,
+            allow_below_max_model_len=(
+                policy.allow_below_max_model_len
+                or ws_policy.allow_below_max_model_len
+            ),
+        )
+        notes.extend(ws_notes)
+
+    device_groups = [
+        g for g in kv_cache_config.kv_cache_groups if not g.host_resident
+    ]
+    # Validate env/policy even for zero or one device group (where the caller
+    # keeps the shared pool) so a misconfigured enabled policy fails fast
+    # instead of silently looking like "nothing to split".
+    resolved_ws = validate_pool_plan_policy(
+        policy,
+        max_model_len=max_model_len,
+        memory_budget_bytes=available_memory,
+        num_device_groups=len(device_groups),
+    )
+    if len(device_groups) <= 1:
+        return None
+
+    pages = (
+        list(block_bytes)
+        if block_bytes is not None
+        else [_group_block_bytes(g, vllm_config) for g in device_groups]
+    )
+    if len(pages) != len(device_groups):
+        raise KVPlannerError(
+            "block_bytes must have one entry per device group "
+            f"({len(device_groups)}), got {len(pages)}"
+        )
+    profiles = []
+    for i, (group, page) in enumerate(zip(device_groups, pages)):
+        d_max = group.max_allocated_blocks_per_request(vllm_config)
+        d_ws = (
+            d_max
+            if resolved_ws == max_model_len
+            else _blocks_per_request_at(group, resolved_ws, vllm_config)
+        )
+        profiles.append(
+            GroupProfile(
+                group_index=i,
+                blocks_per_request=d_ws,
+                page_bytes=page,
+                blocks_per_request_max_model_len=d_max,
+                prefix_cacheable=bool(getattr(group, "prefix_cacheable", False)),
+                is_draft=bool(getattr(group, "is_draft", False)),
+            )
+        )
+    plan = plan_group_pools(
+        profiles,
+        policy,
+        max_model_len=max_model_len,
+        memory_budget_bytes=available_memory,
+        max_num_seqs=getattr(vllm_config.scheduler_config, "max_num_seqs", None),
+    )
+    if plan is None:
+        return None
+    if notes:
+        plan = replace(plan, warnings=tuple(notes) + plan.warnings)
+    return plan
 
 
 def plan_pool_num_blocks(
@@ -1172,81 +1340,24 @@ def plan_pool_num_blocks(
     available_memory: int,
     target_prompt_len: int | None = None,
 ) -> list[int] | None:
-    """Split `available_memory` into one private pool per device group.
+    """Backward-compatible wrapper around :func:`build_pool_plan`.
 
-    With one shared pool a request consumes the sum of every group's blocks,
-    so a group whose blocks cover few tokens (a sliding-window drafter that
-    DCP cannot scale) eats the id budget of a group whose blocks cover many.
-    Private pools remove that coupling: group `g` needs
-    `concurrency * blocks_per_request_g` blocks, and the concurrency is the
-    largest value whose total memory fits.
-
-    Returns `None` when there is nothing to split (a single device group), so
-    the legacy shared pool stays in place.
+    Prefer ``build_pool_plan`` for the full transparent plan. Returns ``None``
+    when private pools do not apply (fewer than two device groups) or when the
+    budget cannot hold the target active concurrency (a warning is logged and
+    the caller keeps the shared pool).
     """
-    device_groups = [g for g in kv_cache_config.kv_cache_groups if not g.host_resident]
-    if len(device_groups) <= 1:
-        return None
-
-    if target_prompt_len is None:
-        demand = [
-            g.max_allocated_blocks_per_request(vllm_config) for g in device_groups
-        ]
-    else:
-        demand = [
-            _blocks_per_request_at(g, target_prompt_len, vllm_config)
-            for g in device_groups
-        ]
-    _demand_scale = envs.VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE
-    if not (_demand_scale > 0):
-        raise ValueError(
-            "VLLM_PER_GROUP_KV_POOLS_DEMAND_SCALE must be a positive number, "
-            f"got {_demand_scale!r}"
+    try:
+        plan = build_pool_plan(
+            kv_cache_config,
+            vllm_config,
+            available_memory,
+            working_set_len=target_prompt_len,
         )
-    if _demand_scale != 1.0 and len(demand) > 1:
-        demand = [demand[0]] + [d * _demand_scale for d in demand[1:]]
-    # Bytes one block costs in a group: every layer keeps its own page.
-    page = [
-        sum(spec.page_size_bytes for spec in g.kv_cache_specs.values())
-        for g in device_groups
-    ]
-    per_concurrency = sum(d * p for d, p in zip(demand, page))
-    if per_concurrency <= 0:
+    except InsufficientKVMemory as exc:
+        logger.warning("Per-group KV pools skipped: %s", exc)
         return None
-
-    concurrency = available_memory // per_concurrency
-    if concurrency <= 0:
-        return None
-    # Round down so the total never exceeds `available_memory`.
-    counts = [max(1, int(concurrency * d)) for d in demand]
-
-    # Hand the truncation slack back, so the split does not leave a hole the
-    # size of one concurrency unit unused. Three passes, in this order:
-    #   1. whole concurrency units, proportionally to demand (keeps the groups
-    #      balanced, so no group becomes the new bottleneck);
-    #   2. whole blocks to whichever pool is currently the tightest -- the only
-    #      way to raise the concurrency the whole set of pools can sustain;
-    #   3. whatever is left (less than one block of the tightest pool) to the
-    #      pool with the smallest page, which fills it finest.
-    used = sum(c * p for c, p in zip(counts, page))
-    leftover = available_memory - used
-    if leftover > 0:
-        extra = leftover // per_concurrency
-        if extra > 0:
-            counts = [c + int(extra * d) for c, d in zip(counts, demand)]
-            used = sum(c * p for c, p in zip(counts, page))
-            leftover = available_memory - used
-        while leftover > 0:
-            tightest = min(range(len(counts)), key=lambda i: counts[i] / demand[i])
-            if leftover < page[tightest]:
-                break
-            counts[tightest] += 1
-            leftover -= page[tightest]
-        smallest = min(range(len(page)), key=lambda i: page[i] or float("inf"))
-        if page[smallest] > 0 and leftover >= page[smallest]:
-            counts[smallest] += int(leftover // page[smallest])
-
-    return counts
+    return list(plan.pool_num_blocks) if plan is not None else None
 
 
 def get_max_concurrency_for_kv_cache_config(
@@ -1272,10 +1383,12 @@ def get_max_concurrency_for_kv_cache_config(
     if kv_cache_config.pool_num_blocks_list is not None:
         # Private pools: a request draws each group's blocks from that group's
         # own pool, so the binding limit is the tightest pool rather than the
-        # sum over groups.
+        # sum over groups. Each pool's BlockPool holds one null block that is
+        # never usable by requests, hence the -1.
+        max_model_len = vllm_config.model_config.max_model_len
         limits = [
-            kv_cache_config.pool_num_blocks(pool_id)
-            / group.max_allocated_blocks_per_request(vllm_config)
+            max(0, kv_cache_config.pool_num_blocks(pool_id) - 1)
+            / max(1, _blocks_per_request_at(group, max_model_len, vllm_config))
             for group, pool_id in zip(
                 kv_cache_config.kv_cache_groups,
                 kv_cache_config.block_pool_ids,

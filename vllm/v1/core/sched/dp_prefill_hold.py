@@ -586,13 +586,18 @@ class PrefillHold:
                 yield remaining
         sched = self._scheduler
         num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
-        # Free KV blocks if the last release stopped for lack of them.
-        free = (
-            sched.kv_cache_manager.block_pool.get_num_free_blocks()
-            - sched._inflight_prefill_reserved_blocks()
-            if sched.prefill_kv_stopped
-            else None
-        )
+        # Free KV blocks if the last release stopped for lack of them. With
+        # private pools a request draws blocks from every pool, so admission
+        # must fit each pool separately instead of comparing a summed demand
+        # with pool 0's free count.
+        free_by_pool: dict[int, int] | None = None
+        if sched.prefill_kv_stopped:
+            free_by_pool = sched.kv_cache_manager.get_num_free_blocks_by_pool()
+            for pool_id, blocks in (
+                sched._inflight_prefill_reserved_blocks_by_pool().items()
+            ):
+                if pool_id in free_by_pool:
+                    free_by_pool[pool_id] -= blocks
         # Sessions waiting for their next streaming input keep their slots.
         slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
         slots -= len(sched.running)
@@ -603,10 +608,17 @@ class PrefillHold:
             if slots < 0:
                 return
             remaining = num_prefill_tokens(req)
-            if free is not None:
-                free -= self._num_blocks_to_admit(req, req.num_tokens - remaining)
-                if free < 0:
+            if free_by_pool is not None:
+                admit_by_pool = self._num_blocks_to_admit_by_pool(
+                    req, req.num_tokens - remaining
+                )
+                if any(
+                    free_by_pool.get(pool_id, 0) - blocks < 0
+                    for pool_id, blocks in admit_by_pool.items()
+                ):
                     return
+                for pool_id, blocks in admit_by_pool.items():
+                    free_by_pool[pool_id] = free_by_pool.get(pool_id, 0) - blocks
             # Full prefix hits leave 1 token, which the scheduler never defers.
             if remaining > 1:
                 yield remaining
@@ -632,10 +644,19 @@ class PrefillHold:
     def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
         """Roughly the KV blocks a waiting request needs to be admitted: those
         of its full sequence it lacks, less its prefix hit's share."""
-        blocks = self._scheduler._request_remaining_blocks(request)
+        return sum(self._num_blocks_to_admit_by_pool(request, cached_tokens).values())
+
+    def _num_blocks_to_admit_by_pool(
+        self, request: "Request", cached_tokens: int
+    ) -> dict[int, int]:
+        blocks = self._scheduler._request_remaining_blocks_by_pool(request)
         if request.num_computed_tokens or not cached_tokens:
             return blocks
-        return blocks - blocks * cached_tokens // max(request.num_tokens, 1)
+        total = max(request.num_tokens, 1)
+        return {
+            pool_id: num_blocks - num_blocks * cached_tokens // total
+            for pool_id, num_blocks in blocks.items()
+        }
 
     def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
         """Apply all ranks' rows from a DP state sync, resetting if all idle."""

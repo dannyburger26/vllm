@@ -20,6 +20,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    PrefixLookupGroup,
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
@@ -130,7 +131,7 @@ class KVCacheCoordinator(ABC):
         else:
             _pool_sizes = {
                 pool_id: kv_cache_config.pool_num_blocks(pool_id)
-                for pool_id in set(_pool_ids)
+                for pool_id in sorted(set(_pool_ids))
             }
         self.block_pools = {
             pool_id: BlockPool(
@@ -140,6 +141,7 @@ class KVCacheCoordinator(ABC):
                 enable_kv_cache_events=enable_kv_cache_events,
                 metrics_collector=metrics_collector,
                 num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+                pool_id=pool_id,
             )
             for pool_id, num_blocks in _pool_sizes.items()
         }
@@ -147,6 +149,7 @@ class KVCacheCoordinator(ABC):
         # token count is identical across pools; the single-group path uses
         # pool 0).
         self.block_pool = self.block_pools[0]
+        self.pool_id_by_group = tuple(_pool_ids)
 
         self.single_type_managers = tuple(
             create_single_type_manager(
@@ -170,6 +173,119 @@ class KVCacheCoordinator(ABC):
             manager.block_size for manager in self.single_type_managers
         )
 
+    def pool_id_for_group(self, group_id: int) -> int:
+        """Pool that owns group `group_id`'s blocks (raw `block_pool_ids`)."""
+        return self.pool_id_by_group[group_id]
+
+    def allocation_pool_id_for_group(self, group_id: int) -> int:
+        """Pool whose free capacity is checked for `group_id`'s demand.
+
+        The legacy shared-pool layout (no private pools) historically checks
+        the sum of every group's blocks -- including host-resident groups --
+        against pool 0's free count; the host pool is a sentinel capacity that
+        never had its own accounting key. Preserve that by accounting every
+        legacy group to pool 0. Only private pools give each group (and pool)
+        its own accounting bucket.
+        """
+        if self.kv_cache_config.pool_num_blocks_list is None:
+            return 0
+        return self.pool_id_for_group(group_id)
+
+    def _blocks_to_allocate_for_group(
+        self,
+        i: int,
+        manager,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+    ) -> int:
+        if isinstance(manager, CrossAttentionManager):
+            # For cross-attention, we issue a single static allocation
+            # of blocks based on the number of encoder input tokens.
+            return manager.get_num_blocks_to_allocate(
+                request_id,
+                num_encoder_tokens,
+                [],
+                0,
+                0,
+                num_encoder_tokens,
+                apply_admission_cap=apply_admission_cap,
+            )
+        if isinstance(manager, MambaManager):
+            return manager.get_num_blocks_to_allocate(
+                request_id,
+                num_tokens,
+                new_computed_blocks[i],
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+                num_prompt_tokens=num_prompt_tokens,
+                retention_interval=self.retention_interval,
+            )
+        if apply_admission_cap:
+            reservation = manager.get_num_blocks_to_reserve(request_id, num_tokens)
+            if reservation is not None:
+                return reservation
+        return manager.get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks[i],
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+
+    def get_num_blocks_to_allocate_by_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+    ) -> dict[int, int]:
+        """Per-pool blocks the request needs to be allocated.
+
+        Private layouts charge each group to its own pool, so a request needs
+        `d_p` blocks from each pool `p`. The legacy layout has one owned pool:
+        every group's demand (including host-resident groups) is charged to
+        pool 0, preserving the historical sum-vs-pool0 admission sentinel.
+        """
+        by_pool: dict[int, int] = {}
+        for i, manager in enumerate(self.single_type_managers):
+            blocks = self._blocks_to_allocate_for_group(
+                i,
+                manager,
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+                num_prompt_tokens=num_prompt_tokens,
+            )
+            pool_id = self.allocation_pool_id_for_group(i)
+            by_pool[pool_id] = by_pool.get(pool_id, 0) + blocks
+        return by_pool
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -183,7 +299,10 @@ class KVCacheCoordinator(ABC):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
     ) -> int:
-        """Get the number of device blocks needed to be allocated for the request.
+        """Get the total number of blocks needed across all pools.
+
+        This scalar is the sum of `get_num_blocks_to_allocate_by_pool`; use the
+        per-pool method for admission, where each pool must fit its own share.
 
         Args:
             request_id: The request ID.
@@ -209,55 +328,23 @@ class KVCacheCoordinator(ABC):
                 to select reusable prefill checkpoints.
 
         Returns:
-            The number of blocks to allocate.
+            The total number of blocks to allocate.
 
         """
-        num_blocks_to_allocate = 0
-        for i, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, CrossAttentionManager):
-                # For cross-attention, we issue a single static allocation
-                # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_encoder_tokens,
-                    [],
-                    0,
-                    0,
-                    num_encoder_tokens,
-                    apply_admission_cap=apply_admission_cap,
-                )
-            elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                    num_prompt_tokens=num_prompt_tokens,
-                    retention_interval=self.retention_interval,
-                )
-            else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                )
-        return num_blocks_to_allocate
+        return sum(
+            self.get_num_blocks_to_allocate_by_pool(
+                request_id=request_id,
+                num_tokens=num_tokens,
+                new_computed_blocks=new_computed_blocks,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+                num_prompt_tokens=num_prompt_tokens,
+            ).values()
+        )
 
     def allocate_new_computed_blocks(
         self,
@@ -390,12 +477,25 @@ class KVCacheCoordinator(ABC):
                 )
 
     def reset_prefix_cache(self) -> bool:
-        """Reset each manager's pool once."""
-        pools = dict.fromkeys(
-            manager.block_pool for manager in self.single_type_managers
+        """Reset every pool once, only if all of them can be reset.
+
+        Checking all pools before resetting the first avoids leaving the
+        multi-pool layout partially cleared when one pool still has live
+        blocks.
+        """
+        pools = list(
+            dict.fromkeys(manager.block_pool for manager in self.single_type_managers)
         )
-        if not all([pool.reset_prefix_cache() for pool in pools]):
-            return False
+        for pool in self.block_pools.values():
+            if pool not in pools:
+                pools.append(pool)
+        for pool in pools:
+            if not pool.can_reset_prefix_cache():
+                # Let the failing pool log its standard warning.
+                pool.reset_prefix_cache()
+                return False
+        for pool in pools:
+            pool.reset_prefix_cache()
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
         return True
@@ -719,7 +819,28 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # per-request scratch and never take part in hit lookup; their slot in
         # the per-group hit tuple stays empty.
         groups = self.kv_cache_config.kv_cache_groups
-        self.attention_groups = prefix_lookup_groups(groups)
+        lookup_groups = prefix_lookup_groups(groups)
+        # A lookup group's blocks are fetched from one BlockPool, so groups
+        # that draw from different pools cannot share a lookup group. Private
+        # pools put every group in its own pool, which makes each lookup group
+        # single-group; the legacy layout keeps its original grouping.
+        split_groups: list[PrefixLookupGroup] = []
+        for lookup in lookup_groups:
+            by_pool: dict[int, list[int]] = {}
+            for group_id in lookup.group_ids:
+                by_pool.setdefault(
+                    self.allocation_pool_id_for_group(group_id), []
+                ).append(group_id)
+            if len(by_pool) == 1:
+                split_groups.append(lookup)
+            else:
+                for group_ids in by_pool.values():
+                    split_groups.append(
+                        PrefixLookupGroup(
+                            lookup.manager_config, lookup.block_size, group_ids
+                        )
+                    )
+        self.attention_groups = split_groups
 
         assert self.attention_groups, (
             "HybridKVCacheCoordinator requires at least one cacheable group."
