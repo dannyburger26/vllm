@@ -2341,6 +2341,17 @@ class MooncakeStoreWorker:
         assert self.store is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
+        # The worker's groups are the prefix-cacheable subset at resolved
+        # DCP block sizes; map through layer names to the original config
+        # group so each group resolves its own pool (private pools make
+        # `int(group.host_resident)` wrong for every device group but pool 0).
+        layer_to_group_id = {
+            layer_name: group_id
+            for group_id, config_group in enumerate(
+                self._kv_cache_config.kv_cache_groups
+            )
+            for layer_name in config_group.layer_names
+        }
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             layer_names = group.layer_names
             group_tensors = [kv_caches[name] for name in layer_names]
@@ -2359,7 +2370,31 @@ class MooncakeStoreWorker:
                     )
                 if not group.host_resident:
                     self._device_regions[addr] = length
-            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
+            # A pipeline stage projects a group it holds no layers of into an
+            # empty group; there is nothing to register for it.
+            if not layer_names:
+                continue
+            # Resolve the group's pool through its layers, failing closed when
+            # a layer is unmapped or the group spans several pools (a merged
+            # store group cannot be registered against a single block count).
+            group_ids = set()
+            for name in layer_names:
+                group_id = layer_to_group_id.get(name)
+                if group_id is None:
+                    raise ValueError(
+                        f"Layer {name!r} is not mapped to a KV cache group"
+                    )
+                group_ids.add(group_id)
+            pool_ids = {
+                self._kv_cache_config.block_pool_ids[group_id]
+                for group_id in group_ids
+            }
+            if len(pool_ids) != 1:
+                raise ValueError(
+                    "Mooncake store group layers span KV pools "
+                    f"{sorted(pool_ids)}; register each pool separately"
+                )
+            num_blocks = self._kv_cache_config.pool_num_blocks(next(iter(pool_ids)))
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )

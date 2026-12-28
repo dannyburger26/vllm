@@ -155,7 +155,15 @@ class _WarmupBlockIds:
         self._pool_ids = kv_cache_config.block_pool_ids
         num_pools = max(self._pool_ids, default=0) + 1
         self._model_runner = model_runner
-        self._capacities = [num_committable_kv_blocks(model_runner)] + [
+        if kv_cache_config.pool_num_blocks_list is None:
+            # Legacy shared device pool; pool 0 may still grow under the
+            # extensible KV cache, so its committable count is authoritative.
+            pool0 = num_committable_kv_blocks(model_runner)
+        else:
+            # Private pools: pool 0 is its own device pool, sized independently
+            # of `num_blocks` (which is the smallest pool).
+            pool0 = kv_cache_config.pool_num_blocks(0)
+        self._capacities = [pool0] + [
             kv_cache_config.pool_num_blocks(pool_id) for pool_id in range(1, num_pools)
         ]
         self._num_allocated = [0] * num_pools

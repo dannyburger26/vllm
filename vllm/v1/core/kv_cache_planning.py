@@ -3,6 +3,7 @@
 """KV cache planning: grouping, sizing, and memory-fit logic."""
 
 import math
+import os
 from collections import defaultdict
 from collections.abc import Sequence
 from copy import copy
@@ -10,6 +11,7 @@ from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.collection_utils import chunk_list
@@ -20,8 +22,15 @@ from vllm.v1.core.kv_cache_config_builder import (
     KVCacheConfigBuilder,
     get_kv_cache_config_builder,
 )
+from vllm.v1.core.kv_cache_pool_planner import (
+    KVPlannerError,
+    format_pool_plan,
+    resolve_shared_fallback,
+    unsupported_reason,
+)
 from vllm.v1.core.kv_cache_utils import (
     _kv_cache_device_name,
+    build_pool_plan,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -506,9 +515,15 @@ def get_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
     num_blocks: int,
+    pool_num_blocks_list: list[int] | None = None,
 ) -> KVCacheConfig:
     """Materialize KV cache tensors for `kv_cache_groups` and exactly
-    `num_blocks` blocks."""
+    `num_blocks` blocks.
+
+    With `pool_num_blocks_list` every device group owns a private pool and a
+    disjoint region of the backing allocation; without it the groups overlay
+    each other, which is sound because a block id is owned by one group at a
+    time."""
     if len(kv_cache_groups) == 0:
         # Attention free models do not have KV cache.
         # Return num_blocks=1 as BlockPool always needs a null_block.
@@ -529,9 +544,55 @@ def get_kv_cache_config_from_groups(
 
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     validate_kv_cache_layout(layout, kv_cache_groups)
-    bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
-    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
-    size = bytes_per_block * num_blocks
+    if pool_num_blocks_list is None:
+        bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
+        interleaved_block_stride = (
+            bytes_per_block if layout.is_block_outermost else None
+        )
+        size = bytes_per_block * num_blocks
+        group_pool_ids = [0] * len(kv_cache_groups)
+        group_num_blocks = [num_blocks] * len(kv_cache_groups)
+        group_region_offset = [0] * len(kv_cache_groups)
+    else:
+        # Private pools: one region per pool, disjoint, inside a single
+        # backing allocation so `size` stays uniform across tensors (backends
+        # such as vLLM-Ascend's unified allocator require that).
+        interleaved_block_stride = None
+        group_pool_ids = []
+        group_num_blocks = []
+        next_device = 0
+        for group in kv_cache_groups:
+            if group.host_resident:
+                group_pool_ids.append(len(pool_num_blocks_list))
+                group_num_blocks.append(num_blocks)
+            else:
+                assert next_device < len(pool_num_blocks_list), (
+                    "more device groups than private pools"
+                )
+                group_pool_ids.append(next_device)
+                group_num_blocks.append(pool_num_blocks_list[next_device])
+                next_device += 1
+        group_bytes = [
+            _get_kv_cache_bytes_per_block([g], layout) for g in kv_cache_groups
+        ]
+        pool_region: dict[int, int] = {}
+        for pool_id, block_bytes, blocks in zip(
+            group_pool_ids, group_bytes, group_num_blocks
+        ):
+            pool_region[pool_id] = pool_region.get(pool_id, 0) + block_bytes * blocks
+        size = sum(pool_region.values())
+        pool_offset: dict[int, int] = {}
+        acc = 0
+        for pool_id in sorted(pool_region):
+            pool_offset[pool_id] = acc
+            acc += pool_region[pool_id]
+        running: dict[int, int] = {}
+        group_region_offset = []
+        for pool_id, block_bytes, blocks in zip(
+            group_pool_ids, group_bytes, group_num_blocks
+        ):
+            group_region_offset.append(pool_offset[pool_id] + running.get(pool_id, 0))
+            running[pool_id] = running.get(pool_id, 0) + block_bytes * blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
     #
@@ -545,8 +606,10 @@ def get_kv_cache_config_from_groups(
     # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
 
     kv_cache_tensors = []
-    for group in kv_cache_groups:
-        byte_offset = 0
+    for group_idx, group in enumerate(kv_cache_groups):
+        byte_offset = group_region_offset[group_idx]
+        blocks_in_group = group_num_blocks[group_idx]
+        pool_id = group_pool_ids[group_idx]
         for spec, layer_names in _group_layers_by_spec(group).items():
             block_stride = interleaved_block_stride
             padded_page = _get_layer_block_stride(spec)
@@ -555,7 +618,7 @@ def get_kv_cache_config_from_groups(
                 block_stride = padded_page
             layer_stride, block_stride, _, _, _ = compute_layout_strides(
                 spec,
-                num_blocks,
+                blocks_in_group,
                 len(layer_names),
                 layout,
                 fixed_strides=(None, block_stride, None, None, None),
@@ -567,6 +630,7 @@ def get_kv_cache_config_from_groups(
                     layer_stride=layer_stride,
                     block_stride=block_stride,
                     offset=byte_offset,
+                    pool_id=pool_id,
                 )
             )
             # Block-outer layers share each block; layer-outer ones own regions.
@@ -576,6 +640,7 @@ def get_kv_cache_config_from_groups(
 
     return KVCacheConfig(
         num_blocks=num_blocks,
+        pool_num_blocks_list=pool_num_blocks_list,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(
@@ -1297,6 +1362,30 @@ def _fit_and_check_kv_cache_memory(
             )
 
 
+def _needs_kv_cache_zeroing(groups: Sequence[KVCacheGroup]) -> bool:
+    """Whether the model needs worker-side KV cache zeroing, which private
+    pools cannot express yet (block metadata is not pool-tagged).
+
+    Mirrors `KVCacheConfig.has_mamba_layers` and
+    `KVCacheConfig.has_mixed_precision_kv_cache` over the whole-model groups.
+    Partial hash hits imply a Mamba group, so they are covered here too.
+    """
+    if any(
+        isinstance(spec, MambaSpec)
+        for group in groups
+        for spec in group.kv_cache_specs.values()
+    ):
+        return True
+    precisions = {
+        (spec.dtype, spec.kv_quant_mode)
+        for group in groups
+        if not group.host_resident
+        for spec in group.kv_cache_specs.values()
+        if isinstance(spec, AttentionSpec)
+    }
+    return len(precisions) > 1
+
+
 def plan_kv_cache(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
@@ -1385,20 +1474,122 @@ def plan_kv_cache(
         if global_kv_cache_groups
         else 1
     )
+    shared_num_blocks = num_blocks
+    # Opt-in private pools. Guarded to the single-stage case: with PP every
+    # stage must agree on block ids, and a per-group split would break that.
+    # `global_kv_cache_groups` is the whole model's groups, which is non-empty
+    # for every real model -- it is NOT a "nothing to do" signal.
+    # The unsupported-layout preconditions live in the pure planner module so
+    # every skip reason is explicit and unit-testable.
+    pool_num_blocks_list: list[int] | None = None
+    pool_plan_log: str | None = None
+    allow_shared_fallback = False
+    if envs.VLLM_PER_GROUP_KV_POOLS:
+        allow_shared_fallback = bool(
+            envs.VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK
+        )
+        num_device_groups = sum(
+            1 for g in groups_per_stage[0] if not g.host_resident
+        )
+        skip = unsupported_reason(
+            num_pipeline_stages=len(stage_layers),
+            has_hisparse=vllm_config.attention_config.hisparse_config is not None,
+            has_host_resident_group=any(
+                g.host_resident for g in groups_per_stage[0]
+            ),
+            extensible_kv_cache=bool(
+                getattr(
+                    vllm_config.cache_config, "enable_extensible_kv_cache", False
+                )
+            ),
+            num_gpu_blocks_override=getattr(
+                vllm_config.cache_config, "num_gpu_blocks_override", None
+            ),
+            # Zeroing only blocks private pools when several device groups
+            # would actually be split; a single device group keeps the shared
+            # pool regardless and must not be rejected here.
+            needs_kv_cache_zeroing=(
+                num_device_groups > 1
+                and _needs_kv_cache_zeroing(global_kv_cache_groups)
+            ),
+        )
+        try:
+            if skip is not None:
+                raise KVPlannerError(
+                    f"per-group KV pools are not supported: {skip}"
+                )
+            probe = builder.get_kv_cache_config_from_groups(
+                vllm_config, groups_per_stage[0], num_blocks
+            )
+            pool_plan = build_pool_plan(probe, vllm_config, stage_memory[0])
+        except KVPlannerError as exc:
+            # Fail fast by default; only an explicit opt-in degrades to the
+            # shared pool, with the concrete reason in the warning.
+            message = resolve_shared_fallback(
+                exc, allow_shared_fallback=allow_shared_fallback
+            )
+            logger.warning(
+                "VLLM_PER_GROUP_KV_POOLS=1 but private pools are skipped "
+                "(VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK=1): %s",
+                message,
+            )
+            num_blocks = shared_num_blocks
+        else:
+            if pool_plan is None:
+                logger.warning(
+                    "VLLM_PER_GROUP_KV_POOLS=1 but there is only one "
+                    "device KV cache group, so the shared pool stays."
+                )
+            else:
+                pool_num_blocks_list = list(pool_plan.pool_num_blocks)
+                num_blocks = min(pool_num_blocks_list)
+                pool_plan_log = format_pool_plan(pool_plan)
+
     stage_configs: list[KVCacheConfig] = []
-    for layers, groups in zip(stage_layers, groups_per_stage):
-        assert sum(len(group.layer_names) for group in groups) == len(layers), (
-            "Some layers are not assigned to any group."
-        )
-        stage_configs.append(
-            builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks)
-        )
+    while True:
+        try:
+            for layers, groups in zip(stage_layers, groups_per_stage):
+                assert sum(len(group.layer_names) for group in groups) == len(
+                    layers
+                ), "Some layers are not assigned to any group."
+                stage_configs.append(
+                    builder.get_kv_cache_config_from_groups(
+                        vllm_config, groups, num_blocks, pool_num_blocks_list
+                    )
+                )
+            break
+        except KVPlannerError as exc:
+            if pool_num_blocks_list is None:
+                raise
+            # A platform builder gate may reject the private-pool placement
+            # even though planning succeeded (e.g. vLLM-Ascend's unified
+            # allocator raises KVPlannerError). Fail fast by default; only the
+            # explicit opt-in falls back to the shared pool, re-materializing it
+            # from scratch so no later code references the stale pool list or
+            # its log.
+            message = resolve_shared_fallback(
+                exc, allow_shared_fallback=allow_shared_fallback
+            )
+            logger.warning(
+                "VLLM_PER_GROUP_KV_POOLS=1 but the backend rejected the "
+                "private-pool layout, falling back to the shared pool "
+                "(VLLM_PER_GROUP_KV_POOLS_ALLOW_SHARED_FALLBACK=1): %s",
+                message,
+            )
+            pool_num_blocks_list = None
+            pool_plan_log = None
+            num_blocks = shared_num_blocks
+            stage_configs = []
+
+    if pool_plan_log is not None:
+        logger.info("Per-group KV pools enabled:\n%s", pool_plan_log)
 
     cache_config = vllm_config.cache_config
     # HiSparse sizes its host pool when it places it, and rejects PP.
     host_pool = stage_configs[0]
     scheduler_config = KVCacheConfig(
         num_blocks=num_blocks,
+        pool_num_blocks_list=pool_num_blocks_list,
         kv_cache_tensors=[],
         kv_cache_groups=list(global_kv_cache_groups),
         hisparse_host_num_blocks=host_pool.hisparse_host_num_blocks,
@@ -1548,9 +1739,12 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         vllm_config: VllmConfig,
         kv_cache_groups: list[KVCacheGroup],
         num_blocks: int,
+        pool_num_blocks_list: list[int] | None = None,
     ) -> KVCacheConfig:
         """See `KVCacheConfigBuilder.get_kv_cache_config_from_groups`."""
-        return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+        return get_kv_cache_config_from_groups(
+            vllm_config, kv_cache_groups, num_blocks, pool_num_blocks_list
+        )
 
 
 def finalize_extensible_kv_cache(
