@@ -245,6 +245,9 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         if getattr(self.config, "draft_vocab_size", None) is None:
             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
+        # Reserve the native MTP layer index without changing local weight keys.
+        if (vllm_config.additional_config or {}).get("mtp1_dspark6") is not None:
+            target_layer_num += 1
         self.model = self.model_cls(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
