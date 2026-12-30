@@ -1041,6 +1041,15 @@ class WorkerProc:
     def worker_main(*args, **kwargs):
         """Worker initialization and execution loops.
         This runs a background process"""
+        # A5-sim 3P1D compatibility (A3 torch_npu): workers in one pod share a
+        # single IP, and TP x PCP creates several HCCL groups whose root ranks
+        # would otherwise bind the same default port (EI0019). Give every
+        # local worker its own base-port window. No-op when unset.
+        _hccl_base = os.environ.get("HCCL_IF_BASE_PORT")
+        if _hccl_base:
+            _rank = int(kwargs.get("rank", 0) or 0)
+            _step = int(os.environ.get("HCCL_IF_BASE_PORT_STEP", "500"))
+            os.environ["HCCL_IF_BASE_PORT"] = str(int(_hccl_base) + _rank * _step)
         if logging_config := getattr(kwargs["vllm_config"], "logging_config", None):
             configure_logging(logging_config)
 
