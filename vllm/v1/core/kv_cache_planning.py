@@ -1362,13 +1362,17 @@ def _fit_and_check_kv_cache_memory(
             )
 
 
-def _needs_kv_cache_zeroing(groups: Sequence[KVCacheGroup]) -> bool:
-    """Whether the model needs worker-side KV cache zeroing, which private
-    pools cannot express yet (block metadata is not pool-tagged).
+def _needs_kv_cache_zeroing(
+    groups: Sequence[KVCacheGroup], *, private_pools: bool = False
+) -> bool:
+    """Whether the model needs worker-side KV cache zeroing.
 
-    Mirrors `KVCacheConfig.has_mamba_layers` and
-    `KVCacheConfig.has_mixed_precision_kv_cache` over the whole-model groups.
-    Partial hash hits imply a Mamba group, so they are covered here too.
+    Mamba states are read before they are fully written, and a block
+    reinterpreted under a different KV precision can decode stale bytes to
+    NaN/Inf. With private per-group pools a block can only be reused by layers
+    of its own group, so precision mixing across groups no longer needs
+    zeroing; only a single group mixing precisions does. Partial hash hits
+    imply a Mamba group, so they are covered here too.
     """
     if any(
         isinstance(spec, MambaSpec)
@@ -1376,6 +1380,18 @@ def _needs_kv_cache_zeroing(groups: Sequence[KVCacheGroup]) -> bool:
         for spec in group.kv_cache_specs.values()
     ):
         return True
+    if private_pools:
+        for group in groups:
+            if group.host_resident:
+                continue
+            group_precisions = {
+                (spec.dtype, spec.kv_quant_mode)
+                for spec in group.kv_cache_specs.values()
+                if isinstance(spec, AttentionSpec)
+            }
+            if len(group_precisions) > 1:
+                return True
+        return False
     precisions = {
         (spec.dtype, spec.kv_quant_mode)
         for group in groups
@@ -1510,7 +1526,7 @@ def plan_kv_cache(
             # pool regardless and must not be rejected here.
             needs_kv_cache_zeroing=(
                 num_device_groups > 1
-                and _needs_kv_cache_zeroing(global_kv_cache_groups)
+                and _needs_kv_cache_zeroing(global_kv_cache_groups, private_pools=True)
             ),
         )
         try:
@@ -1607,10 +1623,16 @@ def plan_kv_cache(
         for block_bytes, layers in zip(bytes_per_block, stage_layers)
     )
     # Every worker receives the scheduler's new_block_ids_to_zero.
-    needs_zeroing = any(
-        stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
-        for stage in stage_configs
-    )
+    if pool_num_blocks_list is not None:
+        needs_zeroing = any(
+            _needs_kv_cache_zeroing(stage.kv_cache_groups, private_pools=True)
+            for stage in stage_configs
+        )
+    else:
+        needs_zeroing = any(
+            stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
+            for stage in stage_configs
+        )
     for config in (scheduler_config, *stage_configs):
         config.prefix_cache_retention_interval = (
             cache_config.prefix_cache_retention_interval
