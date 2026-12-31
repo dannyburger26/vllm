@@ -95,6 +95,20 @@ class GroupProfile:
     host_resident: bool = False
 
 
+def dflash_pool_demand_blocks(prompt_len: int, block_size: int, params) -> int:
+    """Steady per-request DFlash tail blocks for pool sizing.
+
+    The runtime admission cap multiplies this tail by the in-flight step
+    count; that is a reservation safety bound, not the pool working set.
+    """
+    tokens = (
+        min(prompt_len, params.tail_tokens)
+        + params.extra_retained_tokens
+        + params.num_lookahead_tokens
+    )
+    return (tokens + block_size - 1) // block_size + 1
+
+
 @dataclass(frozen=True)
 class PoolPlanPolicy:
     """Explicit pool sizing policy.
@@ -434,6 +448,10 @@ def resolve_pool_policy(
         allow_below_max_model_len=allow_below,
         cache_headroom_weights=weights,
         cache_headroom_requests=requests,
+        # max_num_seqs is a scheduler admission cap, not a KV sizing target.
+        # Size each private pool from the memory budget and clamp the active
+        # concurrency instead of failing startup when it cannot fit them all.
+        insufficient_memory="clamp",
     )
     _validate_policy_common(policy)
     return policy, notes

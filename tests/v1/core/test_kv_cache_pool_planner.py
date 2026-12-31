@@ -288,6 +288,43 @@ def test_dspark_default_headroom_is_byte_weighted_equal_request_equivalents():
     )
 
 
+def test_dflash_steady_pool_demand_excludes_inflight_multiplier():
+    params = type(
+        "Params",
+        (),
+        {
+            "tail_tokens": 4096 + 7 * 2,
+            "extra_retained_tokens": 0,
+            "num_lookahead_tokens": 8,
+        },
+    )()
+    # Steady tail blocks: cdiv(4110 + 8, 128) + 1 == 34, not the 102-block
+    # runtime admission cap (3 in-flight tails).
+    assert planner.dflash_pool_demand_blocks(65536, 128, params) == 34
+    assert planner.dflash_pool_demand_blocks(1024, 128, params) == 10
+
+
+def test_dspark_pool_plan_clamps_without_changing_max_num_seqs():
+    # 5-layer BF16 GQA draft next to FP8 MLA target: block pages after the
+    # window fit (target block 2816, draft 128 padded to the target page).
+    profiles = _profiles(
+        [24, 34],
+        [88_166_144, 8_110_080],
+        prefix_cacheable=[True, True],
+    )
+    plan = planner.plan_group_pools(
+        profiles,
+        _policy(target_active_concurrency=64, insufficient_memory="clamp"),
+        max_model_len=262_144,
+        memory_budget_bytes=int(30.23 * 2**30),
+        max_num_seqs=64,
+    )
+    assert plan is not None
+    assert plan.active_concurrency == 13
+    assert plan.pool_num_blocks == (325, 461)
+    assert any("clamped active concurrency from 64 to 13" in w for w in plan.warnings)
+
+
 def test_explicit_weights_override_default_byte_weighting():
     profiles = _profiles(
         [32, 50], [12926976, 491520], prefix_cacheable=[True, True]
@@ -667,6 +704,7 @@ def test_resolve_pool_policy_legacy_deprecated_and_new_settings():
         planner.PoolEnvSettings(), max_model_len=1000, max_num_seqs=32
     )
     assert policy.target_active_concurrency == 32
+    assert policy.insufficient_memory == "clamp"
     assert policy.working_set_len is None
     assert policy.allow_below_max_model_len is False
     assert notes == []

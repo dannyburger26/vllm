@@ -31,6 +31,7 @@ from vllm.v1.core.kv_cache_pool_planner import (
     PoolEnvSettings,
     PoolPlan,
     PoolPlanPolicy,
+    dflash_pool_demand_blocks,
     plan_group_pools,
     resolve_pool_policy,
     validate_pool_plan_policy,
@@ -1165,6 +1166,16 @@ def _blocks_per_request_at(group, prompt_len: int, vllm_config) -> int:
     independent, so reuse it instead of falling through to a prompt-sized
     estimate.
     """
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+        SingleTypeKVCacheManager,
+    )
+
+    if issubclass(group.manager_cls, DFlashSlidingWindowManager):
+        return dflash_pool_demand_blocks(
+            prompt_len, group.block_size, group.manager_config.params
+        )
+
     blocks = group.manager_cls.max_admission_blocks(
         group.manager_config,
         group.block_size,
@@ -1173,7 +1184,6 @@ def _blocks_per_request_at(group, prompt_len: int, vllm_config) -> int:
     )
     if blocks is not None:
         return blocks
-    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
     alloc_fn = group.manager_cls.max_allocated_blocks_per_request
     base_alloc_fn = SingleTypeKVCacheManager.max_allocated_blocks_per_request
@@ -1302,8 +1312,17 @@ def build_pool_plan(
             f"({len(device_groups)}), got {len(pages)}"
         )
     profiles = []
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+    )
+
     for i, (group, page) in enumerate(zip(device_groups, pages)):
         d_max = group.max_allocated_blocks_per_request(vllm_config)
+        if issubclass(group.manager_cls, DFlashSlidingWindowManager):
+            # Steady tail demand does not grow with the context length.
+            d_max = _blocks_per_request_at(
+                group, max_model_len, vllm_config
+            )
         d_ws = (
             d_max
             if resolved_ws == max_model_len
